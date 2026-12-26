@@ -4,12 +4,11 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"kumafs/internal/backend"
+	"kumafs/internal/ratelimit"
 	"kumafs/internal/sigv4"
 	"kumafs/internal/store"
 	"kumafs/internal/uploader"
@@ -45,13 +44,28 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, p *vfs
 
 	decodedLen := sigv4.DecodedContentLength(r)
 	bodyReader := sigv4.WrapBody(r)
+	pv, _ := bodyReader.(sigv4.PayloadVerifier)
+	if decodedLen == 0 && pv != nil {
+		if verr := pv.Verify(); verr != nil {
+			s.writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", verr.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, 0, "XAmzContentSHA256Mismatch"
+		}
+	}
 	transfer := s.router.Metrics().BeginTransfer("s3", "upload", bucket, fmt.Sprintf("%s#part%d", key, partNumber), p.AccessKey)
 	defer s.router.Metrics().EndTransfer(transfer)
 	cr := &countingReader{r: bodyReader, transfer: transfer}
 
 	etag, err := s.uploader.UploadPart(r.Context(), p, uploadID, partNumber, cr, decodedLen)
+	if err == nil && pv != nil {
+		if verr := pv.Verify(); verr != nil {
+			err = verr
+		}
+	}
 	if err != nil {
 		switch {
+		case errors.Is(err, sigv4.ErrContentSHA256Mismatch):
+			s.writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", err.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, cr.n, "XAmzContentSHA256Mismatch"
 		case errors.Is(err, uploader.ErrUploadNotFound):
 			s.writeError(w, http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist.", r.URL.Path, reqID)
 			return http.StatusNotFound, cr.n, "NoSuchUpload"
@@ -103,8 +117,22 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, p 
 
 	etag, err := s.uploader.UploadPart(r.Context(), p, uploadID, partNumber, rc, length)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "InternalError", err.Error(), r.URL.Path, reqID)
-		return http.StatusInternalServerError, "InternalError"
+		switch {
+		case errors.Is(err, uploader.ErrUploadNotFound):
+			s.writeError(w, http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist.", r.URL.Path, reqID)
+			return http.StatusNotFound, "NoSuchUpload"
+		case errors.Is(err, store.ErrTempDiskFull):
+			s.writeError(w, http.StatusServiceUnavailable, "SlowDown", "Temporary spool disk quota reached; please retry shortly.", r.URL.Path, reqID)
+			return http.StatusServiceUnavailable, "SlowDown"
+		case errors.Is(err, uploader.ErrInvalidPart):
+			s.writeError(w, http.StatusBadRequest, "InvalidArgument", err.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, "InvalidArgument"
+		case errors.Is(err, uploader.ErrAlreadyFlushedDiff):
+			s.writeError(w, http.StatusConflict, "InvalidPart", err.Error(), r.URL.Path, reqID)
+			return http.StatusConflict, "InvalidPart"
+		default:
+			return s.writeRouterErr(w, r, err, reqID)
+		}
 	}
 
 	s.writeXML(w, http.StatusOK, struct {
@@ -121,8 +149,16 @@ func (s *Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, p 
 }
 
 func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, p *vfs.Principal, bucket, key string, virtualHosted bool, uploadID, reqID string) (int, string) {
-	body, err := io.ReadAll(io.LimitReader(sigv4.WrapBody(r), 8*1024*1024))
+	body, err := readAndVerifyBody(r, 8*1024*1024)
 	if err != nil {
+		if errors.Is(err, sigv4.ErrContentSHA256Mismatch) {
+			s.writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", err.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, "XAmzContentSHA256Mismatch"
+		}
+		if errors.Is(err, errBodyTooLarge) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, "EntityTooLarge", err.Error(), r.URL.Path, reqID)
+			return http.StatusRequestEntityTooLarge, "EntityTooLarge"
+		}
 		s.writeError(w, http.StatusBadRequest, "MalformedXML", err.Error(), r.URL.Path, reqID)
 		return http.StatusBadRequest, "MalformedXML"
 	}
@@ -155,7 +191,7 @@ func (s *Server) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Re
 	}
 
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if ratelimit.IsHTTPS(r, s.trustedProxies) {
 		scheme = "https"
 	}
 	location := fmt.Sprintf("%s://%s/%s/%s", scheme, r.Host, bucket, key)

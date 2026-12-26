@@ -6,10 +6,14 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,33 +22,45 @@ import (
 	"golang.org/x/net/webdav"
 
 	"kumafs/internal/backend"
+	"kumafs/internal/ratelimit"
 	"kumafs/internal/store"
 	"kumafs/internal/vfs"
 )
 
 // Server exposes mounted virtual buckets via WebDAV with BasicAuth RBAC.
 type Server struct {
-	router  *vfs.Router
-	quota   *store.DiskQuota
-	tempDir string
-	logger  *slog.Logger
-	lockSys webdav.LockSystem
+	router          *vfs.Router
+	quota           *store.DiskQuota
+	tempDir         string
+	logger          *slog.Logger
+	lockSys         webdav.LockSystem
+	trustedProxies  []*net.IPNet
+	authFailLimiter *ratelimit.FailureLimiter
 }
 
-func NewServer(router *vfs.Router, quota *store.DiskQuota, tempDir string, logger *slog.Logger) *Server {
+func NewServer(router *vfs.Router, quota *store.DiskQuota, tempDir string, trustedProxies []string, logger *slog.Logger) *Server {
 	_ = os.MkdirAll(tempDir, 0o755)
 	return &Server{
-		router:  router,
-		quota:   quota,
-		tempDir: tempDir,
-		logger:  logger,
-		lockSys: webdav.NewMemLS(),
+		router:          router,
+		quota:           quota,
+		tempDir:         tempDir,
+		logger:          logger,
+		lockSys:         webdav.NewMemLS(),
+		trustedProxies:  ratelimit.MustParseTrustedProxies(trustedProxies),
+		authFailLimiter: ratelimit.NewFailureLimiter(30, time.Minute),
 	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	w.Header().Set("Server", "KumaFS")
+
+	clientIP := ratelimit.ClientIP(r, s.trustedProxies)
+	if blocked, retry := s.authFailLimiter.IsBlocked(clientIP); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
 
 	user, pass, ok := r.BasicAuth()
 	if !ok {
@@ -56,16 +72,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	principal, err := s.router.RBAC().AuthenticatePassword(r.Context(), "webdav", user, pass)
 	if err != nil {
+		s.authFailLimiter.RecordFailure(clientIP)
 		w.Header().Set("WWW-Authenticate", `Basic realm="KumaFS WebDAV"`)
 		w.WriteHeader(http.StatusUnauthorized)
+		loggedUser := user
+		if len(loggedUser) > 64 {
+			loggedUser = loggedUser[:64]
+		}
 		s.router.Metrics().Record(&store.AuditLog{
 			Protocol:   "webdav",
 			Action:     r.Method,
-			Principal:  user,
+			Principal:  loggedUser,
 			ObjectKey:  r.URL.Path,
 			StatusCode: http.StatusUnauthorized,
 			DurationMs: time.Since(start).Milliseconds(),
-			RemoteAddr: r.RemoteAddr,
+			RemoteAddr: clientIP,
 			ErrorMsg:   "Unauthorized",
 		})
 		return
@@ -74,9 +95,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	bucket, key := splitVirtualPath(r.URL.Path)
 
-	// Return explicit 403 Forbidden for write methods when RBAC or mount ReadOnly denies write access.
+	// Return explicit 403 Forbidden when RBAC or mount ReadOnly denies the requested operation.
 	switch r.Method {
-	case http.MethodPut, http.MethodDelete, "MKCOL", "MOVE", "COPY", "PROPPATCH":
+	case http.MethodPut, http.MethodDelete, "MKCOL", "MOVE", "PROPPATCH", "LOCK", "UNLOCK":
 		if bucket != "" {
 			if _, rerr := s.router.Resolve(r.Context(), principal, bucket, key, true); errors.Is(rerr, vfs.ErrForbidden) || errors.Is(rerr, vfs.ErrReadOnlyMount) {
 				w.WriteHeader(http.StatusForbidden)
@@ -88,10 +109,52 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					ObjectKey:  key,
 					StatusCode: http.StatusForbidden,
 					DurationMs: time.Since(start).Milliseconds(),
-					RemoteAddr: r.RemoteAddr,
+					RemoteAddr: clientIP,
 					ErrorMsg:   "Forbidden",
 				})
 				return
+			}
+		}
+	case "COPY":
+		if bucket != "" {
+			if _, rerr := s.router.Resolve(r.Context(), principal, bucket, key, false); errors.Is(rerr, vfs.ErrForbidden) {
+				w.WriteHeader(http.StatusForbidden)
+				s.router.Metrics().Record(&store.AuditLog{
+					Protocol:   "webdav",
+					Action:     r.Method,
+					Principal:  principal.AccessKey,
+					Bucket:     bucket,
+					ObjectKey:  key,
+					StatusCode: http.StatusForbidden,
+					DurationMs: time.Since(start).Milliseconds(),
+					RemoteAddr: clientIP,
+					ErrorMsg:   "Forbidden",
+				})
+				return
+			}
+		}
+		if destRaw := r.Header.Get("Destination"); destRaw != "" {
+			destPath := destRaw
+			if u, uerr := url.Parse(destRaw); uerr == nil && u.Path != "" {
+				destPath = u.Path
+			}
+			db, dk := splitVirtualPath(destPath)
+			if db != "" {
+				if _, rerr := s.router.Resolve(r.Context(), principal, db, dk, true); errors.Is(rerr, vfs.ErrForbidden) || errors.Is(rerr, vfs.ErrReadOnlyMount) {
+					w.WriteHeader(http.StatusForbidden)
+					s.router.Metrics().Record(&store.AuditLog{
+						Protocol:   "webdav",
+						Action:     r.Method,
+						Principal:  principal.AccessKey,
+						Bucket:     db,
+						ObjectKey:  dk,
+						StatusCode: http.StatusForbidden,
+						DurationMs: time.Since(start).Milliseconds(),
+						RemoteAddr: clientIP,
+						ErrorMsg:   "Forbidden",
+					})
+					return
+				}
 			}
 		}
 	}
@@ -116,7 +179,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Bytes:      sw.bytes,
 		StatusCode: sw.status,
 		DurationMs: time.Since(start).Milliseconds(),
-		RemoteAddr: r.RemoteAddr,
+		RemoteAddr: clientIP,
 	})
 }
 
@@ -138,7 +201,7 @@ func (s *statusRecorder) Write(p []byte) (int, error) {
 }
 
 func splitVirtualPath(raw string) (bucket, rel string) {
-	cleaned := path.Clean("/" + strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+	cleaned := path.Clean("/" + strings.ReplaceAll(raw, "\\", "/"))
 	trimmed := strings.TrimPrefix(cleaned, "/")
 	if trimmed == "" || trimmed == "." {
 		return "", ""
@@ -240,11 +303,33 @@ func (v *vfsFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMo
 		var tracked int64
 		// Preload existing content if not truncating
 		if flag&os.O_TRUNC == 0 {
-			if rc, _, _, _, _, gerr := v.router.OpenStream(ctx, v.principal, bucket, rel, -1, -1); gerr == nil {
-				n, _ := io.Copy(tf, rc)
+			rc, meta, _, _, _, gerr := v.router.OpenStream(ctx, v.principal, bucket, rel, -1, -1)
+			if gerr != nil && !errors.Is(gerr, backend.ErrNotFound) {
+				_ = tf.Close()
+				_ = os.Remove(tmpPath)
+				return nil, mapErr(gerr)
+			}
+			if gerr == nil {
+				initialRes := int64(0)
+				if meta != nil && meta.Size > 0 {
+					if rerr := v.quota.Reserve(ctx, meta.Size, 15*time.Second); rerr != nil {
+						_ = rc.Close()
+						_ = tf.Close()
+						_ = os.Remove(tmpPath)
+						return nil, rerr
+					}
+					initialRes = meta.Size
+				}
+				qw := store.NewQuotaWriter(ctx, v.quota, tf, initialRes, 15*time.Second)
+				_, cerr := io.Copy(qw, rc)
 				_ = rc.Close()
-				tracked = n
-				v.quota.Adjust(tracked)
+				if cerr != nil {
+					_ = tf.Close()
+					_ = os.Remove(tmpPath)
+					qw.Rollback()
+					return nil, cerr
+				}
+				tracked = qw.Finalize()
 				if flag&os.O_APPEND == 0 {
 					_, _ = tf.Seek(0, io.SeekStart)
 				}
@@ -471,24 +556,65 @@ type spoolWriteFile struct {
 	tmpPath   string
 	file      *os.File
 	tracked   int64
+	writeErr  error
 	closed    bool
 }
 
-func (f *spoolWriteFile) Read(p []byte) (int, error)              { return f.file.Read(p) }
-func (f *spoolWriteFile) Seek(off int64, whence int) (int64, error) { return f.file.Seek(off, whence) }
-func (f *spoolWriteFile) Readdir(_ int) ([]fs.FileInfo, error)    { return nil, os.ErrInvalid }
-func (f *spoolWriteFile) Stat() (os.FileInfo, error)              { return f.file.Stat() }
+func (f *spoolWriteFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.file.Read(p)
+}
+
+func (f *spoolWriteFile) Seek(off int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.file.Seek(off, whence)
+}
+
+func (f *spoolWriteFile) Readdir(_ int) ([]fs.FileInfo, error) { return nil, os.ErrInvalid }
+
+func (f *spoolWriteFile) Stat() (os.FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.file.Stat()
+}
 
 func (f *spoolWriteFile) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	n, err := f.file.Write(p)
-	if n > 0 {
-		if info, serr := f.file.Stat(); serr == nil && info.Size() > f.tracked {
-			delta := info.Size() - f.tracked
-			f.quota.Adjust(delta)
-			f.tracked = info.Size()
+	if f.closed {
+		return 0, os.ErrClosed
+	}
+	pos, _ := f.file.Seek(0, io.SeekCurrent)
+	projected := pos + int64(len(p))
+	var reserved int64
+	if projected > f.tracked {
+		need := projected - f.tracked
+		if err := f.quota.Reserve(f.ctx, need, 15*time.Second); err != nil {
+			f.writeErr = err
+			return 0, err
 		}
+		reserved = need
+	}
+	n, err := f.file.Write(p)
+	if err != nil {
+		f.writeErr = err
+	}
+	actualEnd := f.tracked
+	if info, serr := f.file.Stat(); serr == nil {
+		if info.Size() > actualEnd {
+			actualEnd = info.Size()
+		}
+	} else if n > 0 && pos+int64(n) > actualEnd {
+		actualEnd = pos + int64(n)
+	}
+	if reserved > 0 {
+		usedDelta := actualEnd - f.tracked
+		if usedDelta != reserved {
+			f.quota.Adjust(usedDelta - reserved)
+		}
+		f.tracked = actualEnd
 	}
 	return n, err
 }
@@ -507,6 +633,13 @@ func (f *spoolWriteFile) Close() error {
 		f.quota.Release(f.tracked)
 	}()
 
+	// Never commit truncated/partial data when write failed or client disconnected.
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	if err := f.ctx.Err(); err != nil {
+		return err
+	}
 	info, err := f.file.Stat()
 	if err != nil {
 		return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,8 +54,13 @@ type Manager struct {
 	tempDir string
 	logger  *slog.Logger
 
+	configMu sync.Mutex // serializes global rclone config.Data() mutations and Saves
+	initMu   sync.Map   // cacheKey -> *sync.Mutex (singleflight GetFs)
+
 	mu      sync.RWMutex
 	fsCache map[string]fs.Fs
+	mappers map[string]*sqlMapper // channelID -> shared mapper so OAuth rotations propagate across mounts
+	gen     map[string]uint64     // channelID -> invalidation generation
 }
 
 func NewManager(rcloneConfPath, tempDir string, st *store.Store, quota *store.DiskQuota, logger *slog.Logger) (*Manager, error) {
@@ -81,6 +87,8 @@ func NewManager(rcloneConfPath, tempDir string, st *store.Store, quota *store.Di
 		tempDir: tempDir,
 		logger:  logger,
 		fsCache: make(map[string]fs.Fs),
+		mappers: make(map[string]*sqlMapper),
+		gen:     make(map[string]uint64),
 	}
 	if err := m.SyncRcloneConfig(context.Background()); err != nil {
 		logger.Warn("initial rclone config sync warning", "err", err)
@@ -88,13 +96,36 @@ func NewManager(rcloneConfPath, tempDir string, st *store.Store, quota *store.Di
 	return m, nil
 }
 
-// SyncRcloneConfig writes all enabled SQLite channels into rclone's config data so meta-backends
+// Close shuts down all cached rclone backend instances cleanly.
+func (m *Manager) Close() {
+	m.InvalidateAll()
+}
+
+func oauthTokenExpiry(raw string) (time.Time, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return time.Time{}, false
+	}
+	var tok struct {
+		Expiry time.Time `json:"expiry"`
+	}
+	if err := json.Unmarshal([]byte(raw), &tok); err != nil || tok.Expiry.IsZero() {
+		return time.Time{}, false
+	}
+	return tok.Expiry, true
+}
+
+// SyncRcloneConfig writes all SQLite/MySQL channels into rclone's config data so meta-backends
 // (union, crypt, alias) can reference other channels as `<channelName>:<path>`.
+// If rclone.conf already contains a newer refreshed OAuth token than DB (e.g. updated by a
+// meta-backend directly), the newer token is preserved and persisted back to DB.
 func (m *Manager) SyncRcloneConfig(ctx context.Context) error {
 	channels, err := m.store.ListChannels(ctx)
 	if err != nil {
 		return err
 	}
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
+
 	data := config.Data()
 	existing := make(map[string]bool)
 	for _, name := range data.GetSectionList() {
@@ -111,6 +142,17 @@ func (m *Manager) SyncRcloneConfig(ctx context.Context) error {
 				continue
 			}
 			val := v
+			if k == "token" && existing[ch.Name] {
+				if confTok, ok := data.GetValue(ch.Name, "token"); ok && confTok != "" && confTok != v {
+					confExp, confOK := oauthTokenExpiry(confTok)
+					dbExp, dbOK := oauthTokenExpiry(v)
+					if confOK && (!dbOK || confExp.After(dbExp)) {
+						val = confTok
+						_ = m.store.UpdateChannelConfigKey(ctx, ch.ID, "token", confTok)
+						ch.Config["token"] = confTok
+					}
+				}
+			}
 			if pwOpts[k] && val != "" {
 				val = ObscureValue(val)
 			}
@@ -131,13 +173,21 @@ func (m *Manager) SyncRcloneConfig(ctx context.Context) error {
 			data.DeleteSection(name)
 		}
 	}
-	return data.Save()
+	if err := data.Save(); err != nil {
+		return err
+	}
+	if cfgPath := config.GetConfigPath(); cfgPath != "" {
+		_ = os.Chmod(cfgPath, 0o600)
+	}
+	return nil
 }
 
-// InvalidateChannel clears cached fs.Fs instances for a channel and re-syncs rclone.conf.
+// InvalidateChannel clears cached fs.Fs instances & shared mapper for a channel and re-syncs rclone.conf.
 func (m *Manager) InvalidateChannel(channelID string) {
 	var evicted []fs.Fs
 	m.mu.Lock()
+	m.gen[channelID]++
+	delete(m.mappers, channelID)
 	prefix := channelID + "|"
 	for k, f := range m.fsCache {
 		if strings.HasPrefix(k, prefix) {
@@ -150,16 +200,51 @@ func (m *Manager) InvalidateChannel(channelID string) {
 	_ = m.SyncRcloneConfig(context.Background())
 }
 
-// InvalidateAll clears the entire fs.Fs cache.
+// InvalidateAll clears the entire fs.Fs cache and shared mappers.
 func (m *Manager) InvalidateAll() {
 	m.mu.Lock()
 	evicted := make([]fs.Fs, 0, len(m.fsCache))
-	for _, f := range m.fsCache {
+	for k, f := range m.fsCache {
 		evicted = append(evicted, f)
+		if idx := strings.IndexByte(k, '|'); idx > 0 {
+			m.gen[k[:idx]]++
+		}
+	}
+	for cid := range m.mappers {
+		m.gen[cid]++
 	}
 	m.fsCache = make(map[string]fs.Fs)
+	m.mappers = make(map[string]*sqlMapper)
 	m.mu.Unlock()
 	shutdownEvicted(evicted)
+}
+
+func (m *Manager) getOrCreateMapper(ch *store.Channel) *sqlMapper {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.mappers[ch.ID]; ok {
+		return existing
+	}
+	pwOpts := PasswordOptionNames(ch.Provider)
+	chName := ch.Name
+	mapper := newSQLMapper(ch, m.store, m.logger, func(_, key, val string) {
+		// Keep rclone.conf synchronized safely for all updated keys (including refreshed OAuth tokens).
+		m.configMu.Lock()
+		defer m.configMu.Unlock()
+		confVal := val
+		if pwOpts[key] && confVal != "" {
+			confVal = ObscureValue(confVal)
+		}
+		data := config.Data()
+		data.SetValue(chName, key, confVal)
+		if err := data.Save(); err == nil {
+			if cfgPath := config.GetConfigPath(); cfgPath != "" {
+				_ = os.Chmod(cfgPath, 0o600)
+			}
+		}
+	})
+	m.mappers[ch.ID] = mapper
+	return mapper
 }
 
 func shutdownEvicted(evicted []fs.Fs) {
@@ -191,13 +276,29 @@ func (m *Manager) GetFs(ctx context.Context, ch *store.Channel, subPath string, 
 		return cached, nil
 	}
 
+	// Singleflight per cacheKey prevents duplicate fs.Fs creation and goroutine leaks.
+	lockVal, _ := m.initMu.LoadOrStore(cacheKey, &sync.Mutex{})
+	keyMu := lockVal.(*sync.Mutex)
+	keyMu.Lock()
+	defer keyMu.Unlock()
+
+	m.mu.RLock()
+	cached, ok = m.fsCache[cacheKey]
+	startGen := m.gen[ch.ID]
+	m.mu.RUnlock()
+	if ok {
+		return cached, nil
+	}
+
 	f, err := m.instantiateFs(context.WithoutCancel(ctx), ch, normSub, autoCreate, true)
 	if err != nil {
 		return nil, err
 	}
 
 	m.mu.Lock()
-	m.fsCache[cacheKey] = f
+	if m.gen[ch.ID] == startGen {
+		m.fsCache[cacheKey] = f
+	}
 	m.mu.Unlock()
 	return f, nil
 }
@@ -216,14 +317,8 @@ func (m *Manager) instantiateFs(ctx context.Context, ch *store.Channel, subPath 
 	}
 
 	var mapper configmap.Mapper
-	if persistUpdates {
-		mapper = newSQLMapper(ch, m.store, m.logger, func(id, key, val string) {
-			// Keep rclone.conf synchronized when OAuth tokens refresh.
-			if key == "token" {
-				config.Data().SetValue(ch.Name, key, val)
-				_ = config.Data().Save()
-			}
-		})
+	if persistUpdates && ch.ID != "" {
+		mapper = m.getOrCreateMapper(ch)
 	} else {
 		mapper = newSQLMapper(ch, nil, m.logger, nil)
 	}
@@ -235,9 +330,12 @@ func (m *Manager) instantiateFs(ctx context.Context, ch *store.Channel, subPath 
 		if errors.Is(err, fs.ErrorDirNotFound) && autoCreate && ch.Provider != "http" {
 			// Try opening parent and making dir, or just return if backend doesn't support it.
 			baseFs, berr := ri.NewFs(ctx, ch.Name, joinProviderRoot(ch.Provider, ch.RootPath, ""), cfgMap)
-			if berr == nil && subPath != "" {
-				if mkErr := baseFs.Mkdir(ctx, subPath); mkErr == nil {
-					f, err = ri.NewFs(ctx, ch.Name, fullRoot, cfgMap)
+			if berr == nil {
+				defer shutdownEvicted([]fs.Fs{baseFs})
+				if subPath != "" {
+					if mkErr := baseFs.Mkdir(ctx, subPath); mkErr == nil {
+						f, err = ri.NewFs(ctx, ch.Name, fullRoot, cfgMap)
+					}
 				}
 			}
 		}
@@ -307,12 +405,14 @@ func (m *Manager) TestChannel(ctx context.Context, ch *store.Channel) (latency t
 	testCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	// Ensure rclone config knows about existing channels if testing union/crypt/alias.
+	// Ensure saved channels persist rotated OAuth2 refresh tokens (e.g. OneDrive/GDrive/GCS).
+	persist := ch.ID != ""
 	start := time.Now()
-	f, err := m.instantiateFs(testCtx, ch, "", ch.Provider == "local", false)
+	f, err := m.instantiateFs(testCtx, ch, "", ch.Provider == "local", persist)
 	if err != nil {
 		return time.Since(start), 0, err
 	}
+	defer shutdownEvicted([]fs.Fs{f})
 	entries, err := f.List(testCtx, "")
 	latency = time.Since(start)
 	if err != nil {
@@ -501,7 +601,7 @@ func (m *Manager) OpenStream(ctx context.Context, f fs.Fs, relPath string, range
 		end := rangeEnd
 		if start < 0 && end >= 0 {
 			// Suffix range (last N bytes)
-			if end == 0 {
+			if end == 0 || total == 0 {
 				return nil, meta, false, "", 0, ErrInvalidRange
 			}
 			start = total - end
@@ -587,23 +687,19 @@ func (m *Manager) PutStream(ctx context.Context, f fs.Fs, relPath string, r io.R
 
 	// Fallback: bounded temp spool file so we can supply exact size to f.Put
 	tmpPath := filepath.Join(m.tempDir, "put-"+uuid.NewString()+".tmp")
-	const initialReserve = 8 * 1024 * 1024
-	if err := m.quota.Reserve(ctx, initialReserve, 30*time.Second); err != nil {
-		return nil, "", err
-	}
 	tf, err := os.Create(tmpPath)
 	if err != nil {
-		m.quota.Release(initialReserve)
 		return nil, "", err
 	}
-	written, copyErr := io.Copy(tf, tr)
+	qw := store.NewQuotaWriter(ctx, m.quota, tf, 0, 30*time.Second)
+	_, copyErr := io.Copy(qw, tr)
 	if copyErr != nil {
 		_ = tf.Close()
 		_ = os.Remove(tmpPath)
-		m.quota.Release(initialReserve)
+		qw.Rollback()
 		return nil, "", copyErr
 	}
-	m.quota.Adjust(written - initialReserve)
+	written := qw.Finalize()
 	defer func() {
 		_ = tf.Close()
 		_ = os.Remove(tmpPath)
@@ -714,6 +810,14 @@ func (m *Manager) Move(ctx context.Context, srcFs fs.Fs, srcRel string, dstFs fs
 func (m *Manager) MoveDir(ctx context.Context, srcFs fs.Fs, srcRel string, dstFs fs.Fs, dstRel string) error {
 	srcRel = NormalizeRelPath(srcRel)
 	dstRel = NormalizeRelPath(dstRel)
+	if srcFs.Name() == dstFs.Name() && srcFs.Root() == dstFs.Root() {
+		if srcRel == dstRel {
+			return nil
+		}
+		if srcRel == "" || strings.HasPrefix(dstRel, srcRel+"/") {
+			return errors.New("cannot move directory into itself")
+		}
+	}
 	entries, err := m.List(ctx, srcFs, srcRel)
 	if err != nil {
 		return err

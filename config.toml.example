@@ -38,6 +38,17 @@ app_id = ""
 app_secret = ""
 # callback_url = "https://kumafs.example.com/api/v1/auth/passport/callback"
 
+[security]
+# Optional: enable AES-256-GCM at-rest encryption for DB secrets (secret_key, channel config_json,
+# passport introspect tokens, jwt_secret, passport_app_secret). Prefer setting KUMAFS_MASTER_KEY env var.
+# Accepts 64-char hex, "base64:<32-bytes>", or an arbitrary passphrase (derived via PBKDF2-SHA256).
+# Note: <data_dir>/rclone.conf uses rclone's obscure format for meta-backends; protect data_dir permissions (0600).
+# master_key = ""
+# Reverse proxy CIDRs/IPs trusted for CF-Connecting-IP, X-Forwarded-For, and X-Forwarded-Proto.
+# Defaults to loopback only; add Docker/LAN proxy subnets explicitly if behind a non-loopback proxy
+# that overwrites/strips client-supplied forwarding headers.
+trusted_proxies = ["127.0.0.1/8", "::1/128"]
+
 [s3]
 region = "us-east-1"
 base_domains = ["s3.localhost", "s3.example.com"]

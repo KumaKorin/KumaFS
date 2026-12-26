@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"path"
@@ -22,20 +23,25 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"kumafs/internal/backend"
+	"kumafs/internal/ratelimit"
 	"kumafs/internal/store"
 	"kumafs/internal/vfs"
 )
 
 // Server exposes mounted virtual buckets over SSH/SFTP with Password & PublicKey RBAC.
 type Server struct {
-	addr     string
-	hostKey  ssh.Signer
-	router   *vfs.Router
-	quota    *store.DiskQuota
-	tempDir  string
-	logger   *slog.Logger
-	listener net.Listener
-	wg       sync.WaitGroup
+	addr            string
+	hostKey         ssh.Signer
+	router          *vfs.Router
+	quota           *store.DiskQuota
+	tempDir         string
+	logger          *slog.Logger
+	authFailLimiter *ratelimit.FailureLimiter
+	handshakeSem    chan struct{}
+	lnMu            sync.Mutex
+	listener        net.Listener
+	activeConns     map[net.Conn]struct{}
+	wg              sync.WaitGroup
 }
 
 func NewServer(addr, hostKeyPath, tempDir string, router *vfs.Router, quota *store.DiskQuota, logger *slog.Logger) (*Server, error) {
@@ -47,12 +53,15 @@ func NewServer(addr, hostKeyPath, tempDir string, router *vfs.Router, quota *sto
 		return nil, err
 	}
 	return &Server{
-		addr:    addr,
-		hostKey: signer,
-		router:  router,
-		quota:   quota,
-		tempDir: tempDir,
-		logger:  logger,
+		addr:            addr,
+		hostKey:         signer,
+		router:          router,
+		quota:           quota,
+		tempDir:         tempDir,
+		logger:          logger,
+		authFailLimiter: ratelimit.NewFailureLimiter(30, time.Minute),
+		handshakeSem:    make(chan struct{}, 64),
+		activeConns:     make(map[net.Conn]struct{}),
 	}, nil
 }
 
@@ -86,25 +95,37 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.lnMu.Lock()
 	s.listener = ln
+	s.lnMu.Unlock()
 	s.logger.Info("sftp server listening", "addr", ln.Addr().String())
 
 	go func() {
 		<-ctx.Done()
-		_ = ln.Close()
+		_ = s.Close()
 	}()
 
 	sshCfg := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			ip := ratelimit.PeerIP(c.RemoteAddr().String())
+			if blocked, _ := s.authFailLimiter.IsBlocked(ip); blocked {
+				return nil, errors.New("too many authentication failures")
+			}
 			p, err := s.router.RBAC().AuthenticatePassword(context.Background(), "sftp", c.User(), string(pass))
 			if err != nil {
+				s.authFailLimiter.RecordFailure(ip)
 				return nil, err
 			}
 			return &ssh.Permissions{Extensions: map[string]string{"credential_id": p.ID}}, nil
 		},
 		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			ip := ratelimit.PeerIP(c.RemoteAddr().String())
+			if blocked, _ := s.authFailLimiter.IsBlocked(ip); blocked {
+				return nil, errors.New("too many authentication failures")
+			}
 			p, err := s.router.RBAC().AuthenticateSSHPublicKey(context.Background(), c.User(), key)
 			if err != nil {
+				s.authFailLimiter.RecordFailure(ip)
 				return nil, err
 			}
 			return &ssh.Permissions{Extensions: map[string]string{"credential_id": p.ID}}, nil
@@ -121,6 +142,16 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 			}
 			continue
 		}
+		if blocked, _ := s.authFailLimiter.IsBlocked(ratelimit.PeerIP(conn.RemoteAddr().String())); blocked {
+			_ = conn.Close()
+			continue
+		}
+		select {
+		case s.handshakeSem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -130,26 +161,57 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 }
 
 func (s *Server) Addr() string {
-	if s.listener != nil {
-		return s.listener.Addr().String()
+	s.lnMu.Lock()
+	ln := s.listener
+	s.lnMu.Unlock()
+	if ln != nil {
+		return ln.Addr().String()
 	}
 	return s.addr
 }
 
 func (s *Server) Close() error {
-	if s.listener != nil {
-		return s.listener.Close()
+	s.lnMu.Lock()
+	ln := s.listener
+	s.listener = nil
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
 	}
-	return nil
+	s.lnMu.Unlock()
+
+	var err error
+	if ln != nil {
+		err = ln.Close()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	s.wg.Wait()
+	return err
 }
 
 func (s *Server) handleConn(rawConn net.Conn, cfg *ssh.ServerConfig) {
-	defer rawConn.Close()
-	sshConn, chans, reqs, err := ssh.NewServerConn(rawConn, cfg)
+	s.lnMu.Lock()
+	s.activeConns[rawConn] = struct{}{}
+	s.lnMu.Unlock()
+	defer func() {
+		s.lnMu.Lock()
+		delete(s.activeConns, rawConn)
+		s.lnMu.Unlock()
+		_ = rawConn.Close()
+	}()
+
+	_ = rawConn.SetDeadline(time.Now().Add(15 * time.Second))
+	sshConn, chans, reqs, err := func() (*ssh.ServerConn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+		defer func() { <-s.handshakeSem }()
+		return ssh.NewServerConn(rawConn, cfg)
+	}()
 	if err != nil {
 		s.logger.Debug("sftp handshake failed", "remote", rawConn.RemoteAddr().String(), "err", err)
 		return
 	}
+	_ = rawConn.SetDeadline(time.Time{})
 	defer sshConn.Close()
 
 	credID := sshConn.Permissions.Extensions["credential_id"]
@@ -160,6 +222,9 @@ func (s *Server) handleConn(rawConn net.Conn, cfg *ssh.ServerConfig) {
 
 	go ssh.DiscardRequests(reqs)
 
+	var sessWG sync.WaitGroup
+	defer sessWG.Wait()
+
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
 			_ = newChan.Reject(ssh.UnknownChannelType, "only session supported")
@@ -169,7 +234,9 @@ func (s *Server) handleConn(rawConn net.Conn, cfg *ssh.ServerConfig) {
 		if err != nil {
 			continue
 		}
+		sessWG.Add(1)
 		go func() {
+			defer sessWG.Done()
 			defer ch.Close()
 			for req := range requests {
 				if req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp" {
@@ -179,7 +246,7 @@ func (s *Server) handleConn(rawConn net.Conn, cfg *ssh.ServerConfig) {
 						quota:      s.quota,
 						tempDir:    s.tempDir,
 						principal:  principal,
-						remoteAddr: rawConn.RemoteAddr().String(),
+						remoteAddr: ratelimit.PeerIP(rawConn.RemoteAddr().String()),
 					}
 					srv := sftp.NewRequestServer(ch, sftp.Handlers{
 						FileGet:  h,
@@ -324,6 +391,39 @@ func (h *sftpHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if err != nil {
 		return nil, err
 	}
+	var tracked int64
+	flags := r.Pflags()
+	if !flags.Trunc && flags.Write {
+		rc, meta, _, _, _, gerr := h.router.OpenStream(r.Context(), h.principal, bucket, rel, -1, -1)
+		if gerr != nil && !errors.Is(gerr, backend.ErrNotFound) {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return nil, mapSFTPErr(gerr)
+		}
+		if gerr == nil {
+			initRes := int64(0)
+			if meta != nil && meta.Size > 0 {
+				if rerr := h.quota.Reserve(r.Context(), meta.Size, 15*time.Second); rerr != nil {
+					_ = rc.Close()
+					_ = f.Close()
+					_ = os.Remove(tmpPath)
+					return nil, rerr
+				}
+				initRes = meta.Size
+			}
+			qw := store.NewQuotaWriter(r.Context(), h.quota, f, initRes, 15*time.Second)
+			_, cerr := io.Copy(qw, rc)
+			_ = rc.Close()
+			if cerr != nil {
+				_ = f.Close()
+				_ = os.Remove(tmpPath)
+				qw.Rollback()
+				return nil, cerr
+			}
+			tracked = qw.Finalize()
+			_, _ = f.Seek(0, io.SeekStart)
+		}
+	}
 	return &sftpWriterAt{
 		ctx:       r.Context(),
 		router:    h.router,
@@ -333,6 +433,7 @@ func (h *sftpHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		key:       rel,
 		tmpPath:   tmpPath,
 		file:      f,
+		tracked:   tracked,
 		start:     time.Now(),
 		handler:   h,
 	}, nil
@@ -453,6 +554,9 @@ type sftpReaderAt struct {
 func (r *sftpReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if off < 0 {
+		return 0, os.ErrInvalid
+	}
 	if off >= r.size {
 		return 0, io.EOF
 	}
@@ -482,7 +586,7 @@ func (r *sftpReaderAt) Close() error {
 		err = r.rc.Close()
 		r.rc = nil
 	}
-	r.handler.audit("READ", r.bucket, r.key, r.totalRead, 200, r.start, err)
+	r.handler.audit("READ", r.bucket, r.key, r.totalRead, errStatus(err), r.start, err)
 	return err
 }
 
@@ -499,19 +603,60 @@ type sftpWriterAt struct {
 	tracked   int64
 	start     time.Time
 	handler   *sftpHandler
+	aborted   bool
+	abortErr  error
 	closed    bool
+}
+
+// TransferError implements pkg/sftp's TransferError interface so disconnected/failed uploads
+// are aborted instead of committing truncated bytes in Close().
+func (w *sftpWriterAt) TransferError(err error) {
+	if err == nil {
+		return
+	}
+	w.mu.Lock()
+	w.aborted = true
+	w.abortErr = err
+	w.mu.Unlock()
 }
 
 func (w *sftpWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	n, err := w.file.WriteAt(p, off)
-	if n > 0 {
-		end := off + int64(n)
-		if end > w.tracked {
-			w.quota.Adjust(end - w.tracked)
-			w.tracked = end
+	if w.closed {
+		return 0, os.ErrClosed
+	}
+	if off < 0 || off > math.MaxInt64-int64(len(p)) {
+		w.aborted = true
+		w.abortErr = os.ErrInvalid
+		return 0, os.ErrInvalid
+	}
+	projected := off + int64(len(p))
+	var reserved int64
+	if projected > w.tracked {
+		need := projected - w.tracked
+		if err := w.quota.Reserve(w.ctx, need, 15*time.Second); err != nil {
+			w.aborted = true
+			w.abortErr = err
+			return 0, err
 		}
+		reserved = need
+	}
+	n, err := w.file.WriteAt(p, off)
+	if err != nil {
+		w.aborted = true
+		w.abortErr = err
+	}
+	actualEnd := w.tracked
+	if n > 0 && off+int64(n) > actualEnd {
+		actualEnd = off + int64(n)
+	}
+	if reserved > 0 {
+		usedDelta := actualEnd - w.tracked
+		if usedDelta != reserved {
+			w.quota.Adjust(usedDelta - reserved)
+		}
+		w.tracked = actualEnd
 	}
 	return n, err
 }
@@ -528,6 +673,15 @@ func (w *sftpWriterAt) Close() error {
 		_ = os.Remove(w.tmpPath)
 		w.quota.Release(w.tracked)
 	}()
+
+	if w.aborted {
+		w.handler.audit("WRITE", w.bucket, w.key, 0, errStatus(w.abortErr), w.start, w.abortErr)
+		return w.abortErr
+	}
+	if err := w.ctx.Err(); err != nil {
+		w.handler.audit("WRITE", w.bucket, w.key, 0, 499, w.start, err)
+		return err
+	}
 
 	info, err := w.file.Stat()
 	if err != nil {

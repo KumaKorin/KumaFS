@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -81,11 +83,16 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err := st.UpsertAdminUser(context.Background(), "admin", string(hash)); err != nil {
 		t.Fatal(err)
 	}
+	adm, err := st.GetAdminUser(context.Background(), "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	storageRoot := filepath.Join(dir, "storage")
 	_ = os.MkdirAll(storageRoot, 0o755)
 	ch := &store.Channel{
 		ID:       "ch-local",
+		OwnerID:  adm.ID,
 		Name:     "local-test",
 		Provider: "local",
 		RootPath: storageRoot,
@@ -99,6 +106,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	m := &store.Mount{
 		ID:         "mnt-media",
+		OwnerID:    adm.ID,
 		Bucket:     "media",
 		ChannelID:  ch.ID,
 		SubPath:    "sub",
@@ -127,6 +135,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	rwCred := &store.Credential{
 		ID:            "cred-rw",
+		OwnerID:       adm.ID,
 		Name:          "rw-user",
 		AccessKey:     "KUMARWKEY1234567",
 		SecretKey:     "rw-super-secret-key-0123456789abcdef",
@@ -141,6 +150,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	roCred := &store.Credential{
 		ID:          "cred-ro",
+		OwnerID:     adm.ID,
 		Name:        "ro-user",
 		AccessKey:   "KUMAROKEY1234567",
 		SecretKey:   "ro-super-secret-key-0123456789abcdef",
@@ -174,7 +184,8 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	davSrv := webdavapi.NewServer(router, quota, cfg.TempDir, logger)
+	t.Cleanup(admSrv.Close)
+	davSrv := webdavapi.NewServer(router, quota, cfg.TempDir, cfg.TrustedProxies, logger)
 
 	s3HTTP := httptest.NewServer(s3Srv)
 	davHTTP := httptest.NewServer(davSrv)
@@ -1300,4 +1311,423 @@ func TestMIAOMCPassportFullFlowAndRevocation(t *testing.T) {
 	if revRes.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after Passport revocation, got %d", revRes.StatusCode)
 	}
+
+	// 5. Login CSRF rejection: missing intent cookie or mismatched ticket must redirect with passport_error
+	csrfRes, err := noRedirect.Get(srv.URL + "/api/v1/auth/passport/callback?passport-ticket=tkt-mock-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = csrfRes.Body.Close()
+	if csrfRes.StatusCode != http.StatusFound || !strings.Contains(csrfRes.Header.Get("Location"), "passport_error=") {
+		t.Fatalf("expected passport_error redirect without intent cookie, got %d %s", csrfRes.StatusCode, csrfRes.Header.Get("Location"))
+	}
+	mismatchReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/auth/passport/callback?passport-ticket=tkt-attacker", nil)
+	for _, c := range startRes.Cookies() {
+		mismatchReq.AddCookie(c)
+	}
+	mismatchRes, err := noRedirect.Do(mismatchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mismatchRes.Body.Close()
+	if mismatchRes.StatusCode != http.StatusFound || !strings.Contains(mismatchRes.Header.Get("Location"), "passport_error=") {
+		t.Fatalf("expected passport_error redirect for mismatched ticket, got %d %s", mismatchRes.StatusCode, mismatchRes.Header.Get("Location"))
+	}
+
+	// 6. Bearer-authenticated profile update must preserve Passport session binding (no bypass on revocation)
+	revoked = false
+	startRes2, err := noRedirect.Get(srv.URL + "/api/v1/auth/passport/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = startRes2.Body.Close()
+	cbReq2, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/auth/passport/callback?passport-ticket=tkt-mock-1", nil)
+	for _, c := range startRes2.Cookies() {
+		cbReq2.AddCookie(c)
+	}
+	cbRes2, err := noRedirect.Do(cbReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cbRes2.Body.Close()
+	var bearerTok string
+	for _, c := range cbRes2.Cookies() {
+		if c.Name == "kumafs_session" {
+			bearerTok = c.Value
+		}
+	}
+	profBody, _ := json.Marshal(map[string]string{"new_username": "steve_mc", "display_name": "Steve New"})
+	profReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/v1/auth/profile", bytes.NewReader(profBody))
+	profReq.Header.Set("Authorization", "Bearer "+bearerTok)
+	profReq.Header.Set("Content-Type", "application/json")
+	profRes, err := http.DefaultClient.Do(profReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(profRes.Body).Decode(&profOut)
+	_ = profRes.Body.Close()
+	if profRes.StatusCode != 200 || profOut.Token == "" {
+		t.Fatalf("passport bearer profile update failed: %d", profRes.StatusCode)
+	}
+	revoked = true
+	checkReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/auth/me", nil)
+	checkReq.Header.Set("Authorization", "Bearer "+profOut.Token)
+	checkRes, err := http.DefaultClient.Do(checkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = checkRes.Body.Close()
+	if checkRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after revoking passport session updated via Bearer token, got %d", checkRes.StatusCode)
+	}
+}
+
+func TestSecurityHardeningIntegration(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	// 1. Tampered non-chunked PutObject X-Amz-Content-Sha256 -> 400 XAmzContentSHA256Mismatch
+	presigner := s3.NewPresignClient(newS3Client(env.s3HTTP.URL, env.rwAK, env.rwSK, true, ""))
+	goodBody := []byte("authentic-content")
+	badSum := sha256.Sum256([]byte("other-content"))
+	badHashHex := hex.EncodeToString(badSum[:])
+	// Use AWS SDK presigned PUT? Wait: sign manually via http request with sigv4-style mismatch using real header signing.
+	// Simplest: sign a request with X-Amz-Content-Sha256 = badHashHex by using PresignPutObject? Even cleaner:
+	// AWS SDK signs real SHA-256 of `goodBody` when we pass a reader, wait - we can replace Body in a custom RoundTripper!
+	tamperClient := s3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider(env.rwAK, env.rwSK, ""),
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPut {
+					tampered := []byte("tampered!-content") // exact same length!
+					req.Body = io.NopCloser(bytes.NewReader(tampered))
+					req.ContentLength = int64(len(tampered))
+				}
+				return http.DefaultTransport.RoundTrip(req)
+			}),
+		},
+	}, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(env.s3HTTP.URL)
+		o.UsePathStyle = true
+	})
+	_ = presigner
+	_ = badHashHex
+	if _, err := tamperClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("tampered.txt"),
+		Body:   bytes.NewReader(goodBody),
+	}); err == nil || !strings.Contains(err.Error(), "XAmzContentSHA256Mismatch") {
+		t.Fatalf("expected XAmzContentSHA256Mismatch on tampered PUT, got: %v", err)
+	}
+	// Ensure tampered object was not left behind
+	psClient := newS3Client(env.s3HTTP.URL, env.rwAK, env.rwSK, true, "")
+	if _, err := psClient.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("tampered.txt"),
+	}); err == nil {
+		t.Fatal("tampered object must not exist after SHA-256 mismatch")
+	}
+
+	// 2. Empty global CORS origins must NOT reflect arbitrary Origin
+	env.s3Srv.UpdateRuntimeSettings("us-east-1", env.cfg.S3BaseDomains, nil)
+	optReq, _ := http.NewRequest(http.MethodOptions, env.s3HTTP.URL+"/media", nil)
+	optReq.Header.Set("Origin", "https://evil.example.com")
+	optResp, err := http.DefaultClient.Do(optReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optResp.Body.Close()
+	if got := optResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty ACAO when global CORS is empty, got %q", got)
+	}
+
+	// 3. Trusted proxy X-Forwarded-Proto: https sets Secure cookie flag; password change revokes old token
+	loginBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "secretpass"})
+	loginReq, _ := http.NewRequest(http.MethodPost, env.admHTTP.URL+"/api/v1/auth/login", bytes.NewReader(loginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-Forwarded-Proto", "https") // test server peer is 127.0.0.1 (trusted)
+	loginResp, err := http.DefaultClient.Do(loginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginData)
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != 200 || loginData.Token == "" {
+		t.Fatalf("login failed: %d", loginResp.StatusCode)
+	}
+	foundSecure := false
+	for _, c := range loginResp.Cookies() {
+		if c.Name == "kumafs_session" && c.Secure {
+			foundSecure = true
+		}
+	}
+	if !foundSecure {
+		t.Fatal("expected Secure flag on kumafs_session cookie behind trusted HTTPS proxy")
+	}
+
+	// Change password -> oldToken must immediately return 401; newToken stays valid
+	cpBody, _ := json.Marshal(map[string]string{"current_password": "secretpass", "new_password": "newsecretpass"})
+	cpReq, _ := http.NewRequest(http.MethodPut, env.admHTTP.URL+"/api/v1/auth/password", bytes.NewReader(cpBody))
+	cpReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	cpReq.Header.Set("Content-Type", "application/json")
+	cpResp, err := http.DefaultClient.Do(cpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cpData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(cpResp.Body).Decode(&cpData)
+	_ = cpResp.Body.Close()
+	if cpResp.StatusCode != 200 || cpData.Token == "" {
+		t.Fatalf("change password failed: %d", cpResp.StatusCode)
+	}
+
+	oldMeReq, _ := http.NewRequest(http.MethodGet, env.admHTTP.URL+"/api/v1/auth/me", nil)
+	oldMeReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	oldMeResp, err := http.DefaultClient.Do(oldMeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = oldMeResp.Body.Close()
+	if oldMeResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for old token after password change, got %d", oldMeResp.StatusCode)
+	}
+
+	newMeReq, _ := http.NewRequest(http.MethodGet, env.admHTTP.URL+"/api/v1/auth/me", nil)
+	newMeReq.Header.Set("Authorization", "Bearer "+cpData.Token)
+	newMeResp, err := http.DefaultClient.Do(newMeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = newMeResp.Body.Close()
+	if newMeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for rotated token after password change, got %d", newMeResp.StatusCode)
+	}
+
+	// 4. Login rate limiting -> 429 with Retry-After after burst (15) is exhausted
+	saw429 := false
+	for i := 0; i < 20; i++ {
+		badBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "wrong"})
+		r, err := http.Post(env.admHTTP.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(badBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			if r.Header.Get("Retry-After") == "" {
+				t.Fatal("expected Retry-After header on 429")
+			}
+			saw429 = true
+			break
+		}
+	}
+	if !saw429 {
+		t.Fatal("expected 429 Too Many Requests when login rate limit exceeded")
+	}
+
+	// 5. Prefix-restricted RBAC must NOT leak sibling keys/prefixes in ListObjectsV2, List, or ListMultipartUploads
+	adm, err := env.st.GetAdminUser(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pxCred := &store.Credential{
+		ID:          "cred-pixiv",
+		OwnerID:     adm.ID,
+		Name:        "pixiv-only",
+		AccessKey:   "KUMAPIXIVKEY1234",
+		SecretKey:   "pixiv-super-secret-key-0123456789abc",
+		Protocols:   []string{"s3", "webdav"},
+		Permissions: []store.BucketRule{{Bucket: "media", Prefix: "pixiv", Access: "readwrite"}},
+		Enabled:     true,
+	}
+	if err := env.st.CreateCredential(ctx, pxCred); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"pixiv/ok.png", "pixiv-evil/secret.png", "other/secret.png"} {
+		if _, err := psClient.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String("media"),
+			Key:    aws.String(k),
+			Body:   strings.NewReader("data"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := psClient.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("pixiv-evil/mp.bin"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := psClient.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("pixiv/mp.bin"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pxS3 := newS3Client(env.s3HTTP.URL, pxCred.AccessKey, pxCred.SecretKey, true, "")
+	for _, pref := range []string{"", "pixiv"} {
+		res, err := pxS3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: aws.String("media"),
+			Prefix: aws.String(pref),
+		})
+		if err != nil {
+			t.Fatalf("ListObjectsV2(prefix=%q) failed: %v", pref, err)
+		}
+		if len(res.Contents) != 1 || aws.ToString(res.Contents[0].Key) != "pixiv/ok.png" {
+			t.Fatalf("ListObjectsV2(prefix=%q) leaked sibling keys: %+v", pref, res.Contents)
+		}
+	}
+	dlmRes, err := pxS3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:    aws.String("media"),
+		Delimiter: aws.String("/"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dlmRes.CommonPrefixes) != 1 || aws.ToString(dlmRes.CommonPrefixes[0].Prefix) != "pixiv/" {
+		t.Fatalf("ListObjectsV2(delimiter=/) leaked sibling prefixes: %+v", dlmRes.CommonPrefixes)
+	}
+	mpRes, err := pxS3.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+		Bucket: aws.String("media"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mpRes.Uploads) != 1 || aws.ToString(mpRes.Uploads[0].Key) != "pixiv/mp.bin" {
+		t.Fatalf("ListMultipartUploads leaked sibling uploads: %+v", mpRes.Uploads)
+	}
+
+	// 6. Suffix range on 0-byte file must return 416 InvalidRange (never 206 bytes 0--1/0)
+	if _, err := psClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("empty.txt"),
+		Body:   bytes.NewReader(nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := psClient.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("empty.txt"),
+		Range:  aws.String("bytes=-10"),
+	}); err == nil || (!strings.Contains(err.Error(), "InvalidRange") && !strings.Contains(err.Error(), "416")) {
+		t.Fatalf("expected 416 InvalidRange for suffix range on 0-byte file, got %v", err)
+	}
+
+	// 7. Moving a directory into itself must be rejected
+	if err := env.router.Mkdir(ctx, nil, "media", "selfdir"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.router.Move(ctx, nil, "media", "selfdir", "media", "selfdir/sub"); err == nil {
+		t.Fatal("expected error moving directory into its own subdirectory")
+	}
+
+	// 8. Oversized unauthenticated auth JSON body must be rejected (MaxBytesReader)
+	bigPayload := `{"username":"admin","password":"` + strings.Repeat("a", 80*1024) + `"}`
+	bigResp, err := http.Post(env.admHTTP.URL+"/api/v1/auth/login", "application/json", strings.NewReader(bigPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bigResp.Body.Close()
+	if bigResp.StatusCode != http.StatusBadRequest && bigResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 400/429 for oversized login JSON body, got %d", bigResp.StatusCode)
+	}
+
+	// 9. Explorer server-side pagination, search, and cache invalidation
+	for _, name := range []string{"pg-a.txt", "pg-b.txt", "pg-c.txt", "find-me.txt"} {
+		if _, err := psClient.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String("media"),
+			Key:    aws.String("paged/" + name),
+			Body:   strings.NewReader("ok"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expGet := func(qs string) (entries []backend.EntryMeta, total int, code int) {
+		r, _ := http.NewRequest(http.MethodGet, env.admHTTP.URL+"/api/v1/explorer/media?"+qs, nil)
+		r.Header.Set("Authorization", "Bearer "+cpData.Token)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			Entries []backend.EntryMeta `json:"entries"`
+			Total   int                 `json:"total"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		return out.Entries, out.Total, resp.StatusCode
+	}
+	e1, tot1, c1 := expGet("path=paged&page=1&page_size=2")
+	e2, tot2, c2 := expGet("path=paged&page=2&page_size=2")
+	if c1 != 200 || c2 != 200 || tot1 != 4 || tot2 != 4 || len(e1) != 2 || len(e2) != 2 || e1[0].Name == e2[0].Name {
+		t.Fatalf("explorer pagination mismatch: p1=%v/%d p2=%v/%d", e1, tot1, e2, tot2)
+	}
+	eSearch, totS, cS := expGet("path=paged&q=FIND-ME")
+	if cS != 200 || totS != 1 || len(eSearch) != 1 || eSearch[0].Name != "find-me.txt" {
+		t.Fatalf("explorer search mismatch: got=%+v total=%d code=%d", eSearch, totS, cS)
+	}
+	delReq, _ := http.NewRequest(http.MethodDelete, env.admHTTP.URL+"/api/v1/explorer/media?path=paged/find-me.txt", nil)
+	delReq.Header.Set("Authorization", "Bearer "+cpData.Token)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != 200 {
+		t.Fatalf("explorer delete failed: %d", delResp.StatusCode)
+	}
+	_, totAfterDel, _ := expGet("path=paged&page=1&page_size=10")
+	if totAfterDel != 3 {
+		t.Fatalf("expected explorer cache invalidated after delete (total=3), got %d", totAfterDel)
+	}
+
+	// 10. S3 ListObjectsV2 pagination with encoding-type=url on keys containing spaces
+	for _, k := range []string{"spaces/file one.txt", "spaces/file two.txt", "spaces/file three.txt"} {
+		if _, err := psClient.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String("media"),
+			Key:    aws.String(k),
+			Body:   strings.NewReader("sp"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var contTok *string
+	seen := make(map[string]bool)
+	for iter := 0; iter < 5; iter++ {
+		out, err := psClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String("media"),
+			Prefix:            aws.String("spaces/"),
+			EncodingType:      types.EncodingTypeUrl,
+			MaxKeys:           aws.Int32(1),
+			ContinuationToken: contTok,
+		})
+		if err != nil {
+			t.Fatalf("ListObjectsV2 space-key page %d failed: %v", iter, err)
+		}
+		for _, obj := range out.Contents {
+			seen[aws.ToString(obj.Key)] = true
+		}
+		if !aws.ToBool(out.IsTruncated) {
+			break
+		}
+		contTok = out.NextContinuationToken
+	}
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 unique space-containing keys across paginated ListObjectsV2, got %d: %+v", len(seen), seen)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

@@ -5,10 +5,13 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"kumafs/internal/config"
+	"kumafs/internal/ratelimit"
 	"kumafs/internal/sigv4"
 	"kumafs/internal/store"
 	"kumafs/internal/uploader"
@@ -27,12 +31,14 @@ const s3TimeFormat = "2006-01-02T15:04:05.000Z"
 // Server implements a dual-mode S3-compatible HTTP gateway supporting both
 // Virtual-Hosted Style (<bucket>.<baseDomain>) and Path-Style (/<bucket>/<key>) simultaneously.
 type Server struct {
-	cfg      *config.Config
-	store    *store.Store
-	router   *vfs.Router
-	uploader *uploader.Manager
-	verifier *sigv4.Verifier
-	logger   *slog.Logger
+	cfg             *config.Config
+	store           *store.Store
+	router          *vfs.Router
+	uploader        *uploader.Manager
+	verifier        *sigv4.Verifier
+	logger          *slog.Logger
+	trustedProxies  []*net.IPNet
+	authFailLimiter *ratelimit.FailureLimiter
 
 	mu          sync.RWMutex
 	region      string
@@ -42,14 +48,16 @@ type Server struct {
 
 func NewServer(cfg *config.Config, st *store.Store, router *vfs.Router, up *uploader.Manager, logger *slog.Logger) *Server {
 	s := &Server{
-		cfg:         cfg,
-		store:       st,
-		router:      router,
-		uploader:    up,
-		logger:      logger,
-		region:      cfg.S3Region,
-		baseDomains: sortDomainsLongestFirst(cfg.S3BaseDomains),
-		corsOrigins: append([]string{}, cfg.CORSOrigins...),
+		cfg:             cfg,
+		store:           st,
+		router:          router,
+		uploader:        up,
+		logger:          logger,
+		trustedProxies:  ratelimit.MustParseTrustedProxies(cfg.TrustedProxies),
+		authFailLimiter: ratelimit.NewFailureLimiter(30, time.Minute),
+		region:          cfg.S3Region,
+		baseDomains:     sortDomainsLongestFirst(cfg.S3BaseDomains),
+		corsOrigins:     append([]string{}, cfg.CORSOrigins...),
 	}
 	s.verifier = &sigv4.Verifier{
 		LookupKey: func(ctx context.Context, accessKey string) (*vfs.Principal, error) {
@@ -160,6 +168,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, baseDomains, _ := s.RuntimeSettings()
 	bucket, key, virtualHosted := ExtractBucketAndKey(r.Host, r.URL.Path, baseDomains)
 
+	// Check per-IP auth failure limiter BEFORE CORS DB lookup or SigV4 verification to prevent spam/DB amplification.
+	clientIP := ratelimit.ClientIP(r, s.trustedProxies)
+	if blocked, retry := s.authFailLimiter.IsBlocked(clientIP); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		s.writeError(w, http.StatusTooManyRequests, "SlowDown", "Too many authentication failures; please retry later.", r.URL.Path, reqID)
+		return
+	}
+
 	// Apply CORS headers and handle browser preflight without SigV4.
 	s.applyCORSHeaders(w, r, bucket)
 	if r.Method == http.MethodOptions {
@@ -170,7 +186,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Authenticate using untouched r.Host and r.URL so both Virtual-Hosted & Path-Style signatures match natively!
 	principal, err := s.verifier.Verify(r)
 	if err != nil {
-		s.logger.Debug("s3 sigv4 auth failed", "host", r.Host, "path", r.URL.Path, "vhost", virtualHosted, "err", err)
+		s.authFailLimiter.RecordFailure(clientIP)
+		s.logger.Debug("s3 sigv4 auth failed", "host", r.Host, "path", r.URL.Path, "vhost", virtualHosted, "ip", clientIP, "err", err)
 		code := "SignatureDoesNotMatch"
 		if errors.Is(err, sigv4.ErrMissingAuth) {
 			code = "AccessDenied"
@@ -188,7 +205,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ObjectKey:   key,
 			StatusCode:  http.StatusForbidden,
 			DurationMs:  time.Since(start).Milliseconds(),
-			RemoteAddr:  r.RemoteAddr,
+			RemoteAddr:  clientIP,
 			VirtualHost: virtualHosted,
 			ErrorMsg:    code,
 		})
@@ -205,7 +222,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Bytes:       nBytes,
 		StatusCode:  statusCode,
 		DurationMs:  time.Since(start).Milliseconds(),
-		RemoteAddr:  r.RemoteAddr,
+		RemoteAddr:  clientIP,
 		VirtualHost: virtualHosted,
 		ErrorMsg:    errMsg,
 	})
@@ -370,11 +387,16 @@ func (s *Server) applyCORSHeaders(w http.ResponseWriter, r *http.Request, bucket
 	}
 
 	if !matched {
-		if len(globalOrigins) > 0 && !originAllowed(origin, globalOrigins) {
+		if len(globalOrigins) == 0 || !originAllowed(origin, globalOrigins) {
+			if origin != "" {
+				w.Header().Add("Vary", "Origin")
+			}
 			return
 		}
-		if origin != "" {
+		if origin != "" && exactOriginAllowed(origin, globalOrigins) {
 			allowedOrigin = origin
+		} else {
+			allowedOrigin = "*"
 		}
 	}
 
@@ -396,6 +418,15 @@ func originAllowed(origin string, allowed []string) bool {
 	}
 	for _, a := range allowed {
 		if a == "*" || strings.EqualFold(a, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+func exactOriginAllowed(origin string, allowed []string) bool {
+	for _, a := range allowed {
+		if strings.EqualFold(a, origin) {
 			return true
 		}
 	}
@@ -465,4 +496,23 @@ func quoteETag(etag string) string {
 		return `""`
 	}
 	return `"` + etag + `"`
+}
+
+var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
+
+func readAndVerifyBody(r *http.Request, maxBytes int64) ([]byte, error) {
+	wrapped := sigv4.WrapBody(r)
+	data, err := io.ReadAll(io.LimitReader(wrapped, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errBodyTooLarge
+	}
+	if pv, ok := wrapped.(sigv4.PayloadVerifier); ok {
+		if verr := pv.Verify(); verr != nil {
+			return nil, verr
+		}
+	}
+	return data, nil
 }

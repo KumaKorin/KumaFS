@@ -5,7 +5,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"path"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -34,10 +37,10 @@ func (p *Principal) CanAccessMount(m *store.Mount) bool {
 	if p == nil || m == nil {
 		return false
 	}
-	if p.OwnerIsAdmin || p.OwnerID == "" {
+	if p.OwnerIsAdmin {
 		return true
 	}
-	return m.OwnerID == p.OwnerID
+	return p.OwnerID != "" && m.OwnerID != "" && m.OwnerID == p.OwnerID
 }
 
 // AllowsProtocol reports whether this credential is permitted to use the given protocol.
@@ -53,13 +56,26 @@ func (p *Principal) AllowsProtocol(proto string) bool {
 	return false
 }
 
+func normalizeRBACPath(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if s == "" {
+		return ""
+	}
+	cleaned := path.Clean("/" + s)
+	trimmed := strings.Trim(cleaned, "/")
+	if trimmed == "." {
+		return ""
+	}
+	return trimmed
+}
+
 // CanAccess evaluates whether the principal has read or readwrite access to (bucket, key).
 func (p *Principal) CanAccess(bucket, key string, write bool) bool {
 	if p == nil {
 		return false
 	}
 	bucket = strings.ToLower(strings.TrimSpace(bucket))
-	key = strings.TrimPrefix(strings.ReplaceAll(key, "\\", "/"), "/")
+	key = normalizeRBACPath(key)
 
 	for _, rule := range p.Permissions {
 		rb := strings.ToLower(strings.TrimSpace(rule.Bucket))
@@ -67,10 +83,10 @@ func (p *Principal) CanAccess(bucket, key string, write bool) bool {
 			continue
 		}
 		if rule.Prefix != "" {
-			rp := strings.TrimPrefix(strings.ReplaceAll(rule.Prefix, "\\", "/"), "/")
-			if rp != "" && !strings.HasPrefix(key, rp) {
-				// Allow listing/statting parent dirs leading to the prefix on read.
-				if write || !strings.HasPrefix(rp, key) {
+			rp := normalizeRBACPath(rule.Prefix)
+			if rp != "" && key != rp && !strings.HasPrefix(key, rp+"/") {
+				// Allow read-only listing/statting of strict ancestor directories leading to the prefix.
+				if write || (key != "" && !strings.HasPrefix(rp, key+"/")) {
 					continue
 				}
 			}
@@ -94,7 +110,11 @@ func (p *Principal) CanListBucket(bucket string) bool {
 	bucket = strings.ToLower(strings.TrimSpace(bucket))
 	for _, rule := range p.Permissions {
 		rb := strings.ToLower(strings.TrimSpace(rule.Bucket))
-		if rb == "*" || rb == bucket {
+		if rb != "*" && rb != bucket {
+			continue
+		}
+		acc := strings.ToLower(strings.TrimSpace(rule.Access))
+		if acc == "readwrite" || acc == "rw" || acc == "*" || acc == "read" || acc == "r" {
 			return true
 		}
 	}
@@ -114,16 +134,43 @@ func (p *Principal) FilterBuckets(mounts []*store.Mount) []*store.Mount {
 
 // RBAC authenticates requests across S3, WebDAV, and SFTP using the configured store.
 type RBAC struct {
-	store *store.Store
+	store         *store.Store
+	lastTouch     sync.Map
+	touchInterval time.Duration
 }
 
 func NewRBAC(st *store.Store) *RBAC {
-	return &RBAC{store: st}
+	return &RBAC{
+		store:         st,
+		touchInterval: time.Minute,
+	}
+}
+
+func (r *RBAC) touchCredential(id string) {
+	interval := r.touchInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	now := time.Now()
+	if prevVal, ok := r.lastTouch.Load(id); ok {
+		prev := prevVal.(time.Time)
+		if now.Sub(prev) < interval {
+			return
+		}
+		if !r.lastTouch.CompareAndSwap(id, prev, now) {
+			return
+		}
+	} else {
+		if _, loaded := r.lastTouch.LoadOrStore(id, now); loaded {
+			return
+		}
+	}
+	go r.store.TouchCredentialUsed(context.Background(), id)
 }
 
 func (r *RBAC) resolveOwner(ctx context.Context, ownerID string) (bool, error) {
 	if ownerID == "" {
-		return true, nil
+		return false, ErrForbidden
 	}
 	u, err := r.store.GetUserByID(ctx, ownerID)
 	if err != nil || !u.Enabled {
@@ -162,7 +209,7 @@ func (r *RBAC) AuthenticateKey(ctx context.Context, protocol, accessKey string) 
 	if !p.AllowsProtocol(protocol) {
 		return nil, ErrForbidden
 	}
-	go r.store.TouchCredentialUsed(context.Background(), c.ID)
+	r.touchCredential(c.ID)
 	return p, nil
 }
 
@@ -186,7 +233,7 @@ func (r *RBAC) AuthenticatePassword(ctx context.Context, protocol, username, pas
 	if !p.AllowsProtocol(protocol) {
 		return nil, ErrForbidden
 	}
-	go r.store.TouchCredentialUsed(context.Background(), c.ID)
+	r.touchCredential(c.ID)
 	return p, nil
 }
 
@@ -220,7 +267,7 @@ func (r *RBAC) AuthenticateSSHPublicKey(ctx context.Context, username string, pu
 			break
 		}
 		if bytes.Equal(parsed.Marshal(), target) {
-			go r.store.TouchCredentialUsed(context.Background(), c.ID)
+			r.touchCredential(c.ID)
 			return p, nil
 		}
 		rest = remaining

@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"kumafs/internal/passport"
+	"kumafs/internal/ratelimit"
 	"kumafs/internal/store"
 )
 
@@ -72,25 +73,20 @@ func (s *Server) resolvePassportCallbackURL(r *http.Request, pcfg passport.Confi
 		return cb
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	if ratelimit.IsHTTPS(r, s.trustedProxies) {
 		scheme = "https"
-	}
-	if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xf != "" {
-		parts := strings.Split(xf, ",")
-		if p := strings.TrimSpace(parts[0]); p == "http" || p == "https" {
-			scheme = p
-		}
 	}
 	return fmt.Sprintf("%s://%s/api/v1/auth/passport/callback", scheme, r.Host)
 }
 
 type passportIntentPayload struct {
 	Intent string `json:"i"` // "login" or "bind:<userID>"
+	Ticket string `json:"t"` // bound to GenerateTicket result to defeat Login CSRF
 	Exp    int64  `json:"e"`
 }
 
-func (s *Server) signPassportIntent(intent string) string {
-	p := passportIntentPayload{Intent: intent, Exp: time.Now().Add(passportIntentTTL).Unix()}
+func (s *Server) signPassportIntent(intent, ticket string) string {
+	p := passportIntentPayload{Intent: intent, Ticket: ticket, Exp: time.Now().Add(passportIntentTTL).Unix()}
 	raw, _ := json.Marshal(p)
 	b64 := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, s.jwtSecret)
@@ -99,35 +95,49 @@ func (s *Server) signPassportIntent(intent string) string {
 	return b64 + "." + sig
 }
 
-func (s *Server) verifyPassportIntent(tok string) (string, bool) {
+func (s *Server) verifyPassportIntent(tok string) (*passportIntentPayload, bool) {
 	parts := strings.Split(tok, ".")
 	if len(parts) != 2 {
-		return "", false
+		return nil, false
 	}
 	mac := hmac.New(sha256.New, s.jwtSecret)
 	mac.Write([]byte("passport:" + parts[0]))
 	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
-		return "", false
+		return nil, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", false
+		return nil, false
 	}
 	var p passportIntentPayload
-	if json.Unmarshal(raw, &p) != nil || p.Intent == "" || time.Now().Unix() > p.Exp {
-		return "", false
+	if json.Unmarshal(raw, &p) != nil || p.Intent == "" || p.Ticket == "" || time.Now().Unix() > p.Exp {
+		return nil, false
 	}
-	return p.Intent, true
+	return &p, true
 }
 
-func clearCookie(w http.ResponseWriter, name string) {
+func (s *Server) clearCookie(w http.ResponseWriter, r *http.Request, name string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   ratelimit.IsHTTPS(r, s.trustedProxies),
+		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
+	})
+}
+
+func (s *Server) setPassportIntentCookie(w http.ResponseWriter, r *http.Request, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     passportIntentCookieName,
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   ratelimit.IsHTTPS(r, s.trustedProxies),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(passportIntentTTL.Seconds()),
 	})
 }
 
@@ -136,6 +146,9 @@ func redirectPassportError(w http.ResponseWriter, r *http.Request, msg string) {
 }
 
 func (s *Server) handlePassportLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthRequest(w, r) {
+		return
+	}
 	pcfg := s.passportConfig(r.Context())
 	if !pcfg.IsReady() {
 		if r.URL.Query().Get("mode") == "json" {
@@ -157,14 +170,7 @@ func (s *Server) handlePassportLogin(w http.ResponseWriter, r *http.Request) {
 		redirectPassportError(w, r, "发起 Passport 登录失败："+err.Error())
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     passportIntentCookieName,
-		Value:    s.signPassportIntent("login"),
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(passportIntentTTL.Seconds()),
-	})
+	s.setPassportIntentCookie(w, r, s.signPassportIntent("login", res.Ticket))
 	if r.URL.Query().Get("mode") == "json" {
 		writeJSON(w, http.StatusOK, map[string]any{"redirect_to": res.RedirectTo})
 		return
@@ -173,6 +179,9 @@ func (s *Server) handlePassportLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePassportBindStart(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
+	if !s.allowAuthRequest(w, r) {
+		return
+	}
 	pcfg := s.passportConfig(r.Context())
 	if !pcfg.IsReady() {
 		writeErr(w, http.StatusBadRequest, "MIAOMC Passport 未启用或配置不完整")
@@ -185,14 +194,7 @@ func (s *Server) handlePassportBindStart(w http.ResponseWriter, r *http.Request,
 		writeErr(w, http.StatusBadGateway, "发起 Passport 绑定失败："+err.Error())
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     passportIntentCookieName,
-		Value:    s.signPassportIntent("bind:" + u.ID),
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(passportIntentTTL.Seconds()),
-	})
+	s.setPassportIntentCookie(w, r, s.signPassportIntent("bind:"+u.ID, res.Ticket))
 	writeJSON(w, http.StatusOK, map[string]any{"redirect_to": res.RedirectTo})
 }
 
@@ -211,18 +213,36 @@ func (s *Server) handlePassportUnbind(w http.ResponseWriter, r *http.Request, u 
 }
 
 func (s *Server) handlePassportCallback(w http.ResponseWriter, r *http.Request) {
-	intent := "login"
-	if c, err := r.Cookie(passportIntentCookieName); err == nil {
-		if parsed, ok := s.verifyPassportIntent(c.Value); ok {
-			intent = parsed
-		}
+	if !s.allowAuthRequest(w, r) {
+		return
 	}
-	clearCookie(w, passportIntentCookieName)
+	c, err := r.Cookie(passportIntentCookieName)
+	s.clearCookie(w, r, passportIntentCookieName)
+	if err != nil {
+		redirectPassportError(w, r, "Passport 登录会话已失效，请重新发起登录")
+		return
+	}
+	intentPayload, ok := s.verifyPassportIntent(c.Value)
+	if !ok {
+		redirectPassportError(w, r, "Passport 登录校验失败，请重新发起登录")
+		return
+	}
+	intent := intentPayload.Intent
 
 	ticket := strings.TrimSpace(r.URL.Query().Get("passport-ticket"))
-	if ticket == "" {
-		redirectPassportError(w, r, "回调缺少 passport-ticket 参数")
+	if ticket == "" || !hmac.Equal([]byte(ticket), []byte(intentPayload.Ticket)) {
+		redirectPassportError(w, r, "Passport 票据校验失败或与当前会话不匹配")
 		return
+	}
+
+	// Bind flow requires caller to still hold an active authenticated session for targetUID.
+	if strings.HasPrefix(intent, "bind:") {
+		targetUID := strings.TrimPrefix(intent, "bind:")
+		_, curUser, authed := s.authenticateRequest(r)
+		if !authed || curUser.ID != targetUID {
+			redirectPassportError(w, r, "绑定身份与当前登录账号不匹配，请重新登录后再试")
+			return
+		}
 	}
 
 	pcfg := s.passportConfig(r.Context())
@@ -343,14 +363,7 @@ func (s *Server) handlePassportCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	tok := s.signSessionToken(u, sid, "passport")
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(sessionTTL.Seconds()),
-	})
+	s.setSessionCookie(w, r, tok)
 	s.recordAudit(r, u.Username, action, info.SubjectType, info.SubjectName, http.StatusOK, 0, "")
 	http.Redirect(w, r, "/", http.StatusFound)
 }
@@ -367,6 +380,7 @@ func (s *Server) verifyPassportSession(r *http.Request, p *sessionPayload, u *st
 	now := time.Now().UTC()
 	if sess.UserID != u.ID || sess.SubjectID != u.PassportSubjectID || now.After(sess.ExpiresAt) {
 		_ = s.store.DeletePassportSession(r.Context(), p.SID)
+		s.rotateLocks.Delete(p.SID)
 		return false
 	}
 	if s.passportVerifyTTL > 0 && now.Sub(sess.VerifiedAt) < s.passportVerifyTTL {
@@ -385,6 +399,7 @@ func (s *Server) verifyPassportSession(r *http.Request, p *sessionPayload, u *st
 		if errors.As(err, &apiErr) && apiErr.IsRevoked() {
 			s.logger.Info("passport session revoked", "user", u.Username, "req_id", apiErr.RequestID, "err", apiErr.Message)
 			_ = s.store.DeletePassportSession(r.Context(), p.SID)
+			s.rotateLocks.Delete(p.SID)
 			return false
 		}
 		// Transient network / 429 / 5xx error: allow brief grace window to avoid kicking online users.
@@ -400,6 +415,7 @@ func (s *Server) verifyPassportSession(r *http.Request, p *sessionPayload, u *st
 	if info.SubjectID != u.PassportSubjectID {
 		s.logger.Warn("passport subject mismatch", "user", u.Username)
 		_ = s.store.DeletePassportSession(r.Context(), p.SID)
+		s.rotateLocks.Delete(p.SID)
 		return false
 	}
 	if info.SubjectName != "" && info.SubjectName != u.PassportSubjectName {
@@ -419,24 +435,51 @@ func (s *Server) verifyPassportSession(r *http.Request, p *sessionPayload, u *st
 	return true
 }
 
+func (s *Server) passportSessionSweeper() {
+	defer s.bgWG.Done()
+	ticker := time.NewTicker(30 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.bgCtx.Done():
+			return
+		case now := <-ticker.C:
+			if ids, err := s.store.DeleteExpiredPassportSessions(s.bgCtx, now.UTC()); err == nil {
+				for _, sid := range ids {
+					s.rotateLocks.Delete(sid)
+				}
+			}
+		}
+	}
+}
+
 func (s *Server) rotatePassportSessionLocked(ctx context.Context, client *passport.Client, sid, observedToken string) {
 	lockVal, _ := s.rotateLocks.LoadOrStore(sid, &sync.Mutex{})
 	mu := lockVal.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
 
-	latest, err := s.store.GetPassportSession(ctx, sid)
+	// Detach from request cancellation so a client disconnect right after upstream rotation
+	// never drops the newly issued introspect_token before persisting it to DB.
+	rotCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+
+	latest, err := s.store.GetPassportSession(rotCtx, sid)
 	if err != nil || latest.IntrospectToken != observedToken {
 		// Already rotated concurrently or deleted.
 		return
 	}
-	rot, err := client.RotateIntrospect(ctx, observedToken)
+	rot, err := client.RotateIntrospect(rotCtx, observedToken)
 	if err != nil {
 		s.logger.Warn("passport token rotation failed", "sid", sid, "err", err)
 		return
 	}
 	now := time.Now().UTC()
-	_ = s.store.UpdatePassportSessionToken(ctx, sid, rot.IntrospectToken, now, now.Add(sessionTTL))
+	exp := latest.ExpiresAt
+	if exp.Before(now) {
+		exp = now.Add(sessionTTL)
+	}
+	_ = s.store.UpdatePassportSessionToken(rotCtx, sid, rot.IntrospectToken, now, exp)
 }
 
 func (s *Server) uniquePassportUsername(ctx context.Context, intro *passport.IntrospectRedeemData) string {

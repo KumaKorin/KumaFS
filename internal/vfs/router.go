@@ -133,7 +133,17 @@ func (r *Router) List(ctx context.Context, p *Principal, bucket, dirPath string)
 	if err != nil {
 		return nil, err
 	}
-	return r.backend.List(ctx, rm.Fs, rm.Key)
+	entries, err := r.backend.List(ctx, rm.Fs, rm.Key)
+	if err != nil || p == nil {
+		return entries, err
+	}
+	filtered := make([]*backend.EntryMeta, 0, len(entries))
+	for _, e := range entries {
+		if p.CanAccess(bucket, e.Key, false) {
+			filtered = append(filtered, e)
+		}
+	}
+	return filtered, nil
 }
 
 func (r *Router) ListRecursive(ctx context.Context, p *Principal, bucket, prefix, delimiter string) ([]*backend.EntryMeta, []string, error) {
@@ -141,7 +151,28 @@ func (r *Router) ListRecursive(ctx context.Context, p *Principal, bucket, prefix
 	if err != nil {
 		return nil, nil, err
 	}
-	return r.backend.ListRecursive(ctx, rm.Fs, prefix, delimiter)
+	normPrefix := rm.Key
+	trimmed := strings.TrimSpace(strings.ReplaceAll(prefix, "\\", "/"))
+	if normPrefix != "" && strings.HasSuffix(trimmed, "/") {
+		normPrefix += "/"
+	}
+	objects, commonPrefixes, err := r.backend.ListRecursive(ctx, rm.Fs, normPrefix, delimiter)
+	if err != nil || p == nil {
+		return objects, commonPrefixes, err
+	}
+	filteredObjs := make([]*backend.EntryMeta, 0, len(objects))
+	for _, o := range objects {
+		if p.CanAccess(bucket, o.Key, false) {
+			filteredObjs = append(filteredObjs, o)
+		}
+	}
+	filteredCP := make([]string, 0, len(commonPrefixes))
+	for _, cp := range commonPrefixes {
+		if p.CanAccess(bucket, cp, false) {
+			filteredCP = append(filteredCP, cp)
+		}
+	}
+	return filteredObjs, filteredCP, nil
 }
 
 func (r *Router) OpenStream(ctx context.Context, p *Principal, bucket, key string, rangeStart, rangeEnd int64) (io.ReadCloser, *backend.EntryMeta, bool, string, int64, error) {
@@ -210,6 +241,16 @@ func (r *Router) Move(ctx context.Context, p *Principal, srcBucket, srcKey, dstB
 		return err
 	}
 	if meta.IsDir {
+		if srcRM.Channel.ID == dstRM.Channel.ID {
+			srcFull := backend.NormalizeRelPath(srcRM.Mount.SubPath + "/" + srcRM.Key)
+			dstFull := backend.NormalizeRelPath(dstRM.Mount.SubPath + "/" + dstRM.Key)
+			if srcFull == dstFull {
+				return nil
+			}
+			if srcFull == "" || strings.HasPrefix(dstFull, srcFull+"/") {
+				return errors.New("cannot move directory into itself")
+			}
+		}
 		return r.backend.MoveDir(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
 	}
 	return r.backend.Move(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)

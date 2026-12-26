@@ -8,7 +8,7 @@ RUN npm run build
 
 # Stage 2: Build static zero-CGO Go binary embedding WebAdmin & rclone drivers
 FROM golang:1.26-alpine AS go-builder
-ARG VERSION=v0.1-beta
+ARG VERSION=v0.1.1-beta
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download

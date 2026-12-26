@@ -18,6 +18,7 @@ import (
 
 	"kumafs/internal/backend"
 	"kumafs/internal/config"
+	"kumafs/internal/sigv4"
 	"kumafs/internal/store"
 	"kumafs/internal/vfs"
 )
@@ -68,20 +69,13 @@ type Manager struct {
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
 }
 
 func NewManager(cfg *config.Config, mpStore store.MultipartStore, quota *store.DiskQuota, router *vfs.Router, logger *slog.Logger) (*Manager, error) {
 	if err := os.MkdirAll(cfg.TempDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
-	used, _ := quota.InitFromDir(cfg.TempDir)
-	logger.Info("initialized temp spool quota",
-		"temp_dir", cfg.TempDir,
-		"metadata_store", mpStore.BackendName(),
-		"used_bytes", used,
-		"soft_limit_bytes", quota.SoftLimit(),
-		"hard_limit_bytes", quota.HardLimit(),
-	)
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m := &Manager{
@@ -96,7 +90,19 @@ func NewManager(cfg *config.Config, mpStore store.MultipartStore, quota *store.D
 		bgCancel: bgCancel,
 	}
 
+	// Recover interrupted uploads & sweep orphaned temp files/dirs BEFORE calculating live quota.
 	m.recoverUploadsOnBoot()
+	m.cleanupOrphanSpool(bgCtx, true)
+	used, _ := quota.InitFromDir(cfg.TempDir)
+	logger.Info("initialized temp spool quota",
+		"temp_dir", cfg.TempDir,
+		"metadata_store", mpStore.BackendName(),
+		"used_bytes", used,
+		"soft_limit_bytes", quota.SoftLimit(),
+		"hard_limit_bytes", quota.HardLimit(),
+	)
+
+	m.bgWG.Add(1)
 	go m.gcLoop()
 	return m, nil
 }
@@ -107,6 +113,21 @@ func (m *Manager) StoreBackendName() string {
 
 func (m *Manager) Close() {
 	m.bgCancel()
+	m.mu.Lock()
+	coords := make([]*uploadCoord, 0, len(m.coords))
+	for _, c := range m.coords {
+		coords = append(coords, c)
+	}
+	m.mu.Unlock()
+	for _, c := range coords {
+		c.mu.Lock()
+		if c.pipeWriter != nil {
+			_ = c.pipeWriter.CloseWithError(errors.New("server shutting down"))
+		}
+		c.mu.Unlock()
+		c.cancel()
+	}
+	m.bgWG.Wait()
 }
 
 func (m *Manager) getOrCreateCoord(uploadID string, enablePipe bool) *uploadCoord {
@@ -122,6 +143,7 @@ func (m *Manager) getOrCreateCoord(uploadID string, enablePipe bool) *uploadCoor
 		}
 		m.coords[uploadID] = c
 		if enablePipe {
+			m.bgWG.Add(1)
 			go m.flushWorker(uploadID, c)
 		}
 	}
@@ -136,8 +158,11 @@ func (m *Manager) removeCoord(uploadID string) {
 	}
 	m.mu.Unlock()
 	if ok {
-		if c.pipeWriter != nil {
-			_ = c.pipeWriter.CloseWithError(errors.New("upload cancelled"))
+		c.mu.Lock()
+		pw := c.pipeWriter
+		c.mu.Unlock()
+		if pw != nil {
+			_ = pw.CloseWithError(errors.New("upload cancelled"))
 		}
 		c.cancel()
 	}
@@ -207,39 +232,62 @@ func (m *Manager) UploadPart(ctx context.Context, principal *vfs.Principal, uplo
 		return "", err
 	}
 
-	reserveBytes := contentLength
-	if reserveBytes < 0 {
-		reserveBytes = 8 * config.MiB
-	}
-	if err := m.quota.Reserve(ctx, reserveBytes, 30*time.Second); err != nil {
-		return "", err
-	}
 	if err := os.MkdirAll(m.uploadDir(uploadID), 0o755); err != nil {
-		m.quota.Release(reserveBytes)
 		return "", err
 	}
 
 	tmpFile := filepath.Join(m.uploadDir(uploadID), fmt.Sprintf("part-%05d.%s.tmp", partNumber, uuid.NewString()[:8]))
 	f, err := os.Create(tmpFile)
 	if err != nil {
-		m.quota.Release(reserveBytes)
 		return "", err
 	}
 
+	// Reserve quota incrementally (prevents unknown-size streams / spoofed decoded length from bypassing limits).
+	initialReserve := int64(0)
+	if contentLength > 0 && contentLength <= 8*config.MiB {
+		initialReserve = contentLength
+		if err := m.quota.Reserve(ctx, initialReserve, 30*time.Second); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpFile)
+			return "", err
+		}
+	}
+	qw := store.NewQuotaWriter(ctx, m.quota, f, initialReserve, 30*time.Second)
+
 	hasher := md5.New()
-	written, copyErr := io.Copy(io.MultiWriter(f, hasher), body)
+	_, copyErr := io.Copy(io.MultiWriter(qw, hasher), body)
+	if copyErr == nil {
+		if pv, ok := body.(sigv4.PayloadVerifier); ok {
+			copyErr = pv.Verify()
+		}
+	}
 	closeErr := f.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmpFile)
-		m.quota.Release(reserveBytes)
+		qw.Rollback()
 		if copyErr != nil {
 			return "", copyErr
 		}
 		return "", closeErr
 	}
 
-	m.quota.Adjust(written - reserveBytes)
+	written := qw.Finalize()
 	etag := hex.EncodeToString(hasher.Sum(nil))
+
+	// Serialize commit phase under coord.mu against concurrent UploadPart, flushWorker, Complete, and Abort.
+	coord := m.getOrCreateCoord(uploadID, false)
+	coord.mu.Lock()
+	defer coord.mu.Unlock()
+
+	curUpload, gerr := m.mpStore.GetUpload(ctx, uploadID)
+	if gerr != nil || curUpload.Status != "active" {
+		_ = os.Remove(tmpFile)
+		m.quota.Release(written)
+		if errors.Is(gerr, store.ErrNotFound) || (gerr == nil && curUpload.Status != "active") {
+			return "", ErrUploadNotFound
+		}
+		return "", gerr
+	}
 
 	existingPart, getPartErr := m.mpStore.GetPart(ctx, uploadID, partNumber)
 	if getPartErr == nil && existingPart.State == "flushed" {
@@ -262,9 +310,6 @@ func (m *Manager) UploadPart(ctx context.Context, principal *vfs.Principal, uplo
 		m.quota.Release(written)
 		return "", err
 	}
-	if oldSize > 0 {
-		m.quota.Release(oldSize)
-	}
 
 	if err := m.mpStore.UpsertPart(ctx, &store.PartRecord{
 		UploadID:   uploadID,
@@ -274,7 +319,15 @@ func (m *Manager) UploadPart(ctx context.Context, principal *vfs.Principal, uplo
 		State:      "received",
 		TempPath:   finalPath,
 	}); err != nil {
+		_ = os.Remove(finalPath)
+		m.quota.Release(written)
+		if oldSize > 0 {
+			m.quota.Release(oldSize)
+		}
 		return "", err
+	}
+	if oldSize > 0 {
+		m.quota.Release(oldSize)
 	}
 
 	if m.router.Backend().CanStreamUnknownSize(rm.Fs) {
@@ -305,7 +358,17 @@ func (m *Manager) ListUploads(ctx context.Context, principal *vfs.Principal, buc
 	if _, err := m.router.Resolve(ctx, principal, bucket, prefix, false); err != nil {
 		return nil, err
 	}
-	return m.mpStore.ListActiveUploads(ctx, bucket, prefix)
+	uploads, err := m.mpStore.ListActiveUploads(ctx, bucket, prefix)
+	if err != nil || principal == nil {
+		return uploads, err
+	}
+	filtered := make([]*store.UploadRecord, 0, len(uploads))
+	for _, u := range uploads {
+		if principal.CanAccess(bucket, u.ObjectKey, false) {
+			filtered = append(filtered, u)
+		}
+	}
+	return filtered, nil
 }
 
 func (m *Manager) AbortMultipartUpload(ctx context.Context, principal *vfs.Principal, uploadID string) error {
@@ -317,11 +380,35 @@ func (m *Manager) AbortMultipartUpload(ctx context.Context, principal *vfs.Princ
 		return err
 	}
 	if principal != nil {
-		if _, err := m.router.Resolve(ctx, principal, u.Bucket, u.ObjectKey, true); err != nil {
-			return err
+		// Allow aborting even if the mount/channel was disabled or removed, as long as RBAC permits write.
+		if !principal.CanAccess(u.Bucket, u.ObjectKey, true) {
+			return vfs.ErrForbidden
+		}
+		if mount, merr := m.router.Store().GetMountByBucket(ctx, u.Bucket); merr == nil && !principal.CanAccessMount(mount) {
+			return vfs.ErrForbidden
 		}
 	}
-	m.removeCoord(uploadID)
+
+	m.mu.Lock()
+	coord, exists := m.coords[uploadID]
+	if exists {
+		delete(m.coords, uploadID)
+	}
+	m.mu.Unlock()
+
+	if exists {
+		coord.mu.Lock()
+		pw := coord.pipeWriter
+		coord.pipeWriter = nil
+		coord.mu.Unlock()
+		if pw != nil {
+			_ = pw.CloseWithError(errors.New("upload aborted"))
+		}
+		coord.cancel()
+		// Wait briefly for in-flight commit/flush holder before wiping spool dir.
+		coord.mu.Lock()
+		defer coord.mu.Unlock()
+	}
 	m.cleanupUploadFiles(uploadID)
 	return m.mpStore.DeleteUpload(ctx, uploadID)
 }
@@ -329,6 +416,18 @@ func (m *Manager) AbortMultipartUpload(ctx context.Context, principal *vfs.Princ
 func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Principal, uploadID string, reqParts []CompletePartInput) (string, *backend.EntryMeta, error) {
 	if len(reqParts) == 0 {
 		return "", nil, ErrInvalidPart
+	}
+
+	// Verify upload exists BEFORE creating coord to prevent unbounded m.coords leaks.
+	preU, err := m.mpStore.GetUpload(ctx, uploadID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", nil, ErrUploadNotFound
+		}
+		return "", nil, err
+	}
+	if preU.Status != "active" && preU.Status != "completing" {
+		return "", nil, ErrUploadNotFound
 	}
 
 	coord := m.getOrCreateCoord(uploadID, false)
@@ -350,8 +449,6 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 		return "", nil, err
 	}
 
-	_ = m.mpStore.UpdateUploadStatus(ctx, uploadID, "completing")
-
 	dbParts, err := m.mpStore.ListParts(ctx, uploadID)
 	if err != nil {
 		return "", nil, err
@@ -362,6 +459,7 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 	}
 
 	var orderedParts []*store.PartRecord
+	selected := make(map[int]bool, len(reqParts))
 	var totalSize int64
 	prevNum := 0
 	for _, rp := range reqParts {
@@ -377,8 +475,38 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 		if wantETag != "" && !strings.EqualFold(wantETag, p.ETag) {
 			return "", nil, fmt.Errorf("%w: part %d expected %s got %s", ErrPartETagMismatch, rp.PartNumber, p.ETag, wantETag)
 		}
+		selected[rp.PartNumber] = true
 		orderedParts = append(orderedParts, p)
 		totalSize += p.Size
+	}
+
+	// Ensure no already-flushed part was omitted (which would commit extra bytes silently)
+	// and never attempt on-demand completion when flushed parts no longer exist on disk (e.g. post-crash).
+	for _, p := range dbParts {
+		if p.State == "flushed" {
+			if !coord.pipeStarted {
+				m.finalizeCleanupLocked(ctx, uploadID, coord)
+				return "", nil, ErrUploadNotFound
+			}
+			if !selected[p.PartNumber] {
+				if coord.pipeWriter != nil {
+					_ = coord.pipeWriter.CloseWithError(ErrInvalidPart)
+					<-coord.doneCh
+				}
+				m.finalizeCleanupLocked(ctx, uploadID, coord)
+				return "", nil, fmt.Errorf("%w: already-flushed part %d cannot be omitted", ErrInvalidPart, p.PartNumber)
+			}
+		}
+	}
+	for _, p := range orderedParts {
+		if !coord.pipeStarted && (p.State == "flushed" || (p.Size > 0 && p.TempPath == "")) {
+			m.finalizeCleanupLocked(ctx, uploadID, coord)
+			return "", nil, ErrUploadNotFound
+		}
+	}
+
+	if err := m.mpStore.UpdateUploadStatus(ctx, uploadID, "completing"); err != nil {
+		return "", nil, err
 	}
 
 	if coord.pipeStarted {
@@ -389,13 +517,13 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 			if err := m.streamPartIntoPipeLocked(ctx, u, coord, p); err != nil {
 				_ = coord.pipeWriter.CloseWithError(err)
 				<-coord.doneCh
-				m.finalizeCleanup(ctx, uploadID)
+				m.finalizeCleanupLocked(ctx, uploadID, coord)
 				return "", nil, err
 			}
 		}
 		_ = coord.pipeWriter.Close()
 		res := <-coord.doneCh
-		m.finalizeCleanup(ctx, uploadID)
+		m.finalizeCleanupLocked(ctx, uploadID, coord)
 		if res.err != nil {
 			return "", nil, res.err
 		}
@@ -409,7 +537,7 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 	defer seqReader.Close()
 
 	meta, _, err := m.router.Backend().PutStream(ctx, rm.Fs, rm.Key, seqReader, totalSize, u.ContentType, time.Now().UTC())
-	m.finalizeCleanup(ctx, uploadID)
+	m.finalizeCleanupLocked(ctx, uploadID, coord)
 	if err != nil {
 		return "", nil, err
 	}
@@ -417,6 +545,7 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 }
 
 func (m *Manager) flushWorker(uploadID string, coord *uploadCoord) {
+	defer m.bgWG.Done()
 	for {
 		select {
 		case <-coord.ctx.Done():
@@ -490,8 +619,12 @@ func (m *Manager) streamPartIntoPipeLocked(ctx context.Context, u *store.UploadR
 	if part.PartNumber >= u.NextPartToFlush {
 		u.NextPartToFlush = part.PartNumber + 1
 	}
-	_ = m.mpStore.MarkPartFlushed(ctx, u.UploadID, part.PartNumber)
-	_ = m.mpStore.UpdateUploadProgress(ctx, u.UploadID, u.NextPartToFlush, u.FlushedBytes)
+	if err := m.mpStore.MarkPartFlushed(ctx, u.UploadID, part.PartNumber); err != nil {
+		return fmt.Errorf("mark part %d flushed: %w", part.PartNumber, err)
+	}
+	if err := m.mpStore.UpdateUploadProgress(ctx, u.UploadID, u.NextPartToFlush, u.FlushedBytes); err != nil {
+		return fmt.Errorf("update upload progress after part %d: %w", part.PartNumber, err)
+	}
 
 	if err := os.Remove(part.TempPath); err == nil || os.IsNotExist(err) {
 		m.quota.Release(part.Size)
@@ -513,7 +646,10 @@ func (r *onDemandPartSequenceReader) Read(p []byte) (int, error) {
 				return 0, io.EOF
 			}
 			part := r.parts[r.idx]
-			if part.Size == 0 || part.TempPath == "" {
+			if part.State == "flushed" || (part.Size > 0 && part.TempPath == "") {
+				return 0, ErrUploadNotFound
+			}
+			if part.Size == 0 {
 				r.idx++
 				continue
 			}
@@ -553,8 +689,14 @@ func (r *onDemandPartSequenceReader) Close() error {
 	return nil
 }
 
-func (m *Manager) finalizeCleanup(ctx context.Context, uploadID string) {
-	m.removeCoord(uploadID)
+func (m *Manager) finalizeCleanupLocked(ctx context.Context, uploadID string, coord *uploadCoord) {
+	m.mu.Lock()
+	if c, ok := m.coords[uploadID]; ok && c == coord {
+		delete(m.coords, uploadID)
+	}
+	m.mu.Unlock()
+	coord.pipeWriter = nil
+	coord.cancel()
 	m.cleanupUploadFiles(uploadID)
 	_ = m.mpStore.DeleteUpload(ctx, uploadID)
 }
@@ -573,34 +715,80 @@ func (m *Manager) cleanupUploadFiles(uploadID string) {
 }
 
 func (m *Manager) recoverUploadsOnBoot() {
-	uploads, err := m.mpStore.ListActiveUploads(context.Background(), "", "")
+	ctx := context.Background()
+	// Fetch ALL uploads regardless of status ("active", "completing", etc.)
+	uploads, err := m.mpStore.ListExpiredUploads(ctx, time.Now().Add(100*365*24*time.Hour))
 	if err != nil {
 		return
 	}
 	for _, u := range uploads {
-		if u.FlushedBytes > 0 {
-			m.logger.Warn("aborting interrupted partial-flushed multipart upload", "upload_id", u.UploadID, "bucket", u.Bucket, "key", u.ObjectKey)
+		broken := u.Status == "completing" || u.Status == "aborted" || u.FlushedBytes > 0 || u.NextPartToFlush > 1
+		if !broken {
+			if parts, perr := m.mpStore.ListParts(ctx, u.UploadID); perr == nil {
+				for _, p := range parts {
+					if p.State == "flushed" || (p.Size > 0 && p.TempPath == "") {
+						broken = true
+						break
+					}
+					if p.TempPath != "" {
+						if _, serr := os.Stat(p.TempPath); serr != nil {
+							broken = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if broken {
+			m.logger.Warn("aborting interrupted multipart upload on boot", "upload_id", u.UploadID, "status", u.Status, "bucket", u.Bucket, "key", u.ObjectKey)
 			m.cleanupUploadFiles(u.UploadID)
-			_ = m.mpStore.DeleteUpload(context.Background(), u.UploadID)
+			_ = m.mpStore.DeleteUpload(ctx, u.UploadID)
+			continue
+		}
+		// Clean any leftover *.tmp files inside surviving active upload dirs.
+		if files, rerr := os.ReadDir(m.uploadDir(u.UploadID)); rerr == nil {
+			for _, fe := range files {
+				if !fe.IsDir() && strings.HasSuffix(fe.Name(), ".tmp") {
+					_ = os.Remove(filepath.Join(m.uploadDir(u.UploadID), fe.Name()))
+				}
+			}
 		}
 	}
 }
 
 // CleanupOrphanSpoolDirs deletes local temp spool directories whose metadata no longer exists
-// (for example, after Redis TTL expires an abandoned zombie upload).
+// (for example, after Redis TTL expires an abandoned zombie upload) as well as aged orphaned *.tmp files.
 func (m *Manager) CleanupOrphanSpoolDirs(ctx context.Context) int {
+	return m.cleanupOrphanSpool(ctx, false)
+}
+
+func (m *Manager) cleanupOrphanSpool(ctx context.Context, cleanAllTmp bool) int {
 	entries, err := os.ReadDir(m.cfg.TempDir)
 	if err != nil {
 		return 0
 	}
 	removed := 0
+	cutoff := time.Now().Add(-m.cfg.UploadPartTTL)
 	for _, e := range entries {
+		name := e.Name()
 		if !e.IsDir() {
+			if strings.HasSuffix(name, ".tmp") {
+				full := filepath.Join(m.cfg.TempDir, name)
+				if info, ierr := e.Info(); ierr == nil {
+					if cleanAllTmp || info.ModTime().Before(cutoff) {
+						if rmErr := os.Remove(full); rmErr == nil {
+							m.quota.Release(info.Size())
+							removed++
+						}
+					}
+				}
+			}
 			continue
 		}
-		uploadID := e.Name()
+		uploadID := name
 		if _, err := m.mpStore.GetUpload(ctx, uploadID); errors.Is(err, store.ErrNotFound) {
 			m.logger.Info("cleaning up orphaned multipart spool dir", "upload_id", uploadID)
+			m.removeCoord(uploadID)
 			m.cleanupUploadFiles(uploadID)
 			removed++
 		}
@@ -609,6 +797,7 @@ func (m *Manager) CleanupOrphanSpoolDirs(ctx context.Context) int {
 }
 
 func (m *Manager) gcLoop() {
+	defer m.bgWG.Done()
 	ticker := time.NewTicker(15 * time.Minute)
 	defer ticker.Stop()
 	for {

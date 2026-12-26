@@ -387,10 +387,23 @@ export const api = {
       method: 'POST',
     }),
 
-  explorerList: (bucket: string, path: string) =>
-    req<{ bucket: string; path: string; entries: EntryMeta[] }>(
-      `/api/v1/explorer/${encodeURIComponent(bucket)}?path=${encodeURIComponent(path)}`
-    ),
+  explorerList: (bucket: string, path: string, page = 1, pageSize = 50, search = '', refresh = false) => {
+    const qs = new URLSearchParams({
+      path,
+      page: String(page),
+      page_size: String(pageSize),
+    });
+    if (search.trim()) qs.set('q', search.trim());
+    if (refresh) qs.set('refresh', '1');
+    return req<{
+      bucket: string;
+      path: string;
+      entries: EntryMeta[];
+      total: number;
+      page: number;
+      page_size: number;
+    }>(`/api/v1/explorer/${encodeURIComponent(bucket)}?${qs.toString()}`);
+  },
   explorerMkdir: (bucket: string, path: string) =>
     req(`/api/v1/explorer/${encodeURIComponent(bucket)}/mkdir`, {
       method: 'POST',

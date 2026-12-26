@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,7 +27,7 @@ import (
 	"kumafs/internal/webdavapi"
 )
 
-var Version = "0.1.0-beta"
+var Version = "0.1.1-beta"
 
 func main() {
 	cmd, configPath, err := parseCLIArgs(os.Args[1:])
@@ -133,18 +134,25 @@ func runServe(configPath string) error {
 		return err
 	}
 	defer st.Close()
+	if cfg.MasterKey != "" {
+		if err := st.SetMasterKey(cfg.MasterKey); err != nil {
+			return fmt.Errorf("configure master key: %w", err)
+		}
+		logger.Info("enabled AES-256-GCM at-rest encryption for database secrets")
+	}
 
 	if err := bootstrap(ctx, cfg, st, logger); err != nil {
 		return err
 	}
 
 	var mpStore store.MultipartStore = store.NewSQLMultipartStore(st)
+	var redisStore *store.RedisMultipartStore
 	if cfg.RedisEnabled {
 		rs, rerr := store.NewRedisMultipartStore(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB, cfg.RedisPrefix, cfg.UploadPartTTL)
 		if rerr != nil {
 			return fmt.Errorf("init redis multipart metadata store: %w", rerr)
 		}
-		defer rs.Close()
+		redisStore = rs
 		mpStore = rs
 		logger.Info("enabled redis multipart metadata store (metadata only, payload stays on temp disk)", "addr", cfg.RedisAddr, "db", cfg.RedisDB, "prefix", cfg.RedisPrefix)
 	}
@@ -152,23 +160,35 @@ func runServe(configPath string) error {
 	quota := store.NewDiskQuota(cfg.TempSoftLimitBytes, cfg.TempHardLimitBytes)
 	bm, err := backend.NewManager(cfg.RcloneConfPath(), cfg.TempDir, st, quota, logger)
 	if err != nil {
+		if redisStore != nil {
+			_ = redisStore.Close()
+		}
 		return err
 	}
 	metrics := vfs.NewMetrics(st)
-	defer metrics.Close()
 
 	rbac := vfs.NewRBAC(st)
 	router := vfs.NewRouter(st, bm, rbac, metrics)
 
 	upMgr, err := uploader.NewManager(cfg, mpStore, quota, router, logger)
 	if err != nil {
+		bm.Close()
+		metrics.Close()
+		if redisStore != nil {
+			_ = redisStore.Close()
+		}
 		return err
 	}
-	defer upMgr.Close()
 
 	s3Srv := s3api.NewServer(cfg, st, router, upMgr, logger)
 	adminSrv, err := adminapi.NewServer(Version, cfg, st, router, s3Srv, quota, mpStore.BackendName(), logger)
 	if err != nil {
+		upMgr.Close()
+		bm.Close()
+		metrics.Close()
+		if redisStore != nil {
+			_ = redisStore.Close()
+		}
 		return err
 	}
 
@@ -188,7 +208,7 @@ func runServe(configPath string) error {
 	}
 
 	if cfg.WebDAVListen != "" {
-		davSrv := webdavapi.NewServer(router, quota, cfg.TempDir, logger)
+		davSrv := webdavapi.NewServer(router, quota, cfg.TempDir, cfg.TrustedProxies, logger)
 		httpServers = append(httpServers, &http.Server{
 			Addr:              cfg.WebDAVListen,
 			Handler:           davSrv,
@@ -235,24 +255,39 @@ func runServe(configPath string) error {
 		"s3_base_domains", strings.Join(cfg.S3BaseDomains, ","),
 	)
 
+	var runErr error
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down KumaFS gracefully...")
 	case err := <-errCh:
 		logger.Error("server exited unexpectedly", "err", err)
+		runErr = err
 		stop()
-		return err
 	}
 
+	// Deterministic shutdown order: HTTP/SFTP drain -> admin sweeper -> uploader -> backends -> metrics drain -> Redis -> DB.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	var httpWG sync.WaitGroup
 	for _, srv := range httpServers {
-		_ = srv.Shutdown(shutdownCtx)
+		httpWG.Add(1)
+		go func(s *http.Server) {
+			defer httpWG.Done()
+			_ = s.Shutdown(shutdownCtx)
+		}(srv)
 	}
 	if sftpSrv != nil {
 		_ = sftpSrv.Close()
 	}
-	return nil
+	httpWG.Wait()
+	adminSrv.Close()
+	upMgr.Close()
+	bm.Close()
+	metrics.Close()
+	if redisStore != nil {
+		_ = redisStore.Close()
+	}
+	return runErr
 }
 
 func bootstrap(ctx context.Context, cfg *config.Config, st *store.Store, logger *slog.Logger) error {

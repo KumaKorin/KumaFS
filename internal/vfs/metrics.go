@@ -62,6 +62,7 @@ type Metrics struct {
 	transfers sync.Map // id -> *ActiveTransfer
 	auditCh   chan *store.AuditLog
 	stopCh    chan struct{}
+	wg        sync.WaitGroup
 	once      sync.Once
 }
 
@@ -71,6 +72,7 @@ func NewMetrics(st *store.Store) *Metrics {
 		auditCh: make(chan *store.AuditLog, 1024),
 		stopCh:  make(chan struct{}),
 	}
+	m.wg.Add(1)
 	go m.auditLoop()
 	return m
 }
@@ -79,6 +81,7 @@ func (m *Metrics) Close() {
 	m.once.Do(func() {
 		close(m.stopCh)
 	})
+	m.wg.Wait()
 }
 
 func (m *Metrics) BeginTransfer(protocol, direction, bucket, objectKey, principal string) *ActiveTransfer {
@@ -164,17 +167,29 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 }
 
 func (m *Metrics) auditLoop() {
+	defer m.wg.Done()
+	writeEntry := func(entry *store.AuditLog) {
+		if m.store != nil {
+			_ = m.store.InsertAuditLog(context.Background(), entry)
+			if m.auditCounter.Add(1)%500 == 0 {
+				_ = m.store.PruneAuditLogs(context.Background(), 10000)
+			}
+		}
+	}
 	for {
 		select {
 		case <-m.stopCh:
-			return
-		case entry := <-m.auditCh:
-			if m.store != nil {
-				_ = m.store.InsertAuditLog(context.Background(), entry)
-				if m.auditCounter.Add(1)%500 == 0 {
-					_ = m.store.PruneAuditLogs(context.Background(), 10000)
+			// Drain buffered entries before exiting so shutdown doesn't drop recent audit logs.
+			for {
+				select {
+				case entry := <-m.auditCh:
+					writeEntry(entry)
+				default:
+					return
 				}
 			}
+		case entry := <-m.auditCh:
+			writeEntry(entry)
 		}
 	}
 }

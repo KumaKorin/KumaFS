@@ -6,6 +6,7 @@ import {
   Card,
   CardContent,
   IconButton,
+  InputAdornment,
   Link,
   MenuItem,
   Skeleton,
@@ -15,6 +16,7 @@ import {
   TableCell,
   TableContainer,
   TableHead,
+  TablePagination,
   TableRow,
   TextField,
   Tooltip,
@@ -27,6 +29,7 @@ import UploadFileRoundedIcon from '@mui/icons-material/UploadFileRounded';
 import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded';
 import DeleteRoundedIcon from '@mui/icons-material/DeleteRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
+import SearchRoundedIcon from '@mui/icons-material/SearchRounded';
 import { api, EntryMeta, formatBytes, Mount } from '../api';
 
 interface Props {
@@ -39,6 +42,11 @@ export default function Explorer({ notify }: Props) {
   const [curPath, setCurPath] = useState('');
   const [entries, setEntries] = useState<EntryMeta[]>([]);
   const [loading, setLoading] = useState(true);
+  const [page, setPage] = useState(0);
+  const [rowsPerPage, setRowsPerPage] = useState(50);
+  const [total, setTotal] = useState(0);
+  const [searchInput, setSearchInput] = useState('');
+  const [search, setSearch] = useState('');
 
   useEffect(() => {
     api.mounts().then((ms) => {
@@ -51,12 +59,29 @@ export default function Explorer({ notify }: Props) {
     });
   }, []);
 
-  const loadDir = async (b = bucket, p = curPath) => {
+  // Debounce directory filename search input
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setSearch(searchInput.trim());
+      setPage(0);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const loadDir = async (
+    b = bucket,
+    p = curPath,
+    pg = page,
+    ps = rowsPerPage,
+    q = search,
+    refresh = false
+  ) => {
     if (!b) return;
     setLoading(true);
     try {
-      const res = await api.explorerList(b, p);
+      const res = await api.explorerList(b, p, pg + 1, ps, q, refresh);
       setEntries(res.entries || []);
+      setTotal(res.total ?? (res.entries?.length || 0));
     } catch (e: any) {
       notify(e.message, 'error');
     } finally {
@@ -65,8 +90,15 @@ export default function Explorer({ notify }: Props) {
   };
 
   useEffect(() => {
-    if (bucket) loadDir(bucket, curPath);
-  }, [bucket, curPath]);
+    if (bucket) loadDir(bucket, curPath, page, rowsPerPage, search, false);
+  }, [bucket, curPath, page, rowsPerPage, search]);
+
+  const navigatePath = (nextPath: string) => {
+    setCurPath(nextPath);
+    setPage(0);
+    setSearchInput('');
+    setSearch('');
+  };
 
   const handleMkdir = async () => {
     const name = window.prompt('请输入新建文件夹名称：');
@@ -75,7 +107,7 @@ export default function Explorer({ notify }: Props) {
     try {
       await api.explorerMkdir(bucket, target);
       notify(`已创建文件夹 ${name}`, 'success');
-      await loadDir();
+      await loadDir(bucket, curPath, page, rowsPerPage, search, true);
     } catch (e: any) {
       notify(e.message, 'error');
     }
@@ -87,7 +119,7 @@ export default function Explorer({ notify }: Props) {
     try {
       await api.explorerUpload(bucket, curPath, file);
       notify(`上传成功：${file.name}`, 'success');
-      await loadDir();
+      await loadDir(bucket, curPath, page, rowsPerPage, search, true);
     } catch (err: any) {
       notify(err.message, 'error');
     } finally {
@@ -100,7 +132,7 @@ export default function Explorer({ notify }: Props) {
     try {
       await api.explorerDelete(bucket, entry.key);
       notify(`已删除 ${entry.name}`, 'success');
-      await loadDir();
+      await loadDir(bucket, curPath, page, rowsPerPage, search, true);
     } catch (e: any) {
       notify(e.message, 'error');
     }
@@ -126,7 +158,7 @@ export default function Explorer({ notify }: Props) {
             value={bucket}
             onChange={(e) => {
               setBucket(e.target.value);
-              setCurPath('');
+              navigatePath('');
             }}
           >
             {mounts.map((m) => (
@@ -142,27 +174,54 @@ export default function Explorer({ notify }: Props) {
             上传文件
             <input type="file" hidden onChange={handleUpload} />
           </Button>
-          <IconButton onClick={() => loadDir()}>
-            <RefreshRoundedIcon />
-          </IconButton>
+          <Tooltip title="强制刷新">
+            <IconButton onClick={() => loadDir(bucket, curPath, page, rowsPerPage, search, true)}>
+              <RefreshRoundedIcon />
+            </IconButton>
+          </Tooltip>
         </Stack>
       </Stack>
 
       <Card>
         <CardContent sx={{ p: 2.5 }}>
-          <Breadcrumbs sx={{ mb: 2 }}>
-            <Link component="button" underline="hover" color="inherit" onClick={() => setCurPath('')}>
-              {bucket || '根目录'}
-            </Link>
-            {segments.map((seg, idx) => {
-              const target = segments.slice(0, idx + 1).join('/');
-              return (
-                <Link key={target} component="button" underline="hover" color="inherit" onClick={() => setCurPath(target)}>
-                  {seg}
-                </Link>
-              );
-            })}
-          </Breadcrumbs>
+          <Stack
+            direction={{ xs: 'column', sm: 'row' }}
+            justifyContent="space-between"
+            alignItems={{ sm: 'center' }}
+            spacing={1.5}
+            sx={{ mb: 2 }}
+          >
+            <Breadcrumbs>
+              <Link component="button" underline="hover" color="inherit" onClick={() => navigatePath('')}>
+                {bucket || '根目录'}
+              </Link>
+              {segments.map((seg, idx) => {
+                const target = segments.slice(0, idx + 1).join('/');
+                return (
+                  <Link key={target} component="button" underline="hover" color="inherit" onClick={() => navigatePath(target)}>
+                    {seg}
+                  </Link>
+                );
+              })}
+            </Breadcrumbs>
+            <TextField
+              size="small"
+              placeholder="搜索当前目录..."
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              disabled={!bucket}
+              sx={{ minWidth: { xs: '100%', sm: 220 } }}
+              slotProps={{
+                input: {
+                  startAdornment: (
+                    <InputAdornment position="start">
+                      <SearchRoundedIcon fontSize="small" color="action" />
+                    </InputAdornment>
+                  ),
+                },
+              }}
+            />
+          </Stack>
 
           {loading ? (
             <Stack spacing={1.25} sx={{ py: 1 }}>
@@ -171,68 +230,84 @@ export default function Explorer({ notify }: Props) {
               ))}
             </Stack>
           ) : (
-            <TableContainer>
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell>名称</TableCell>
-                    <TableCell>大小</TableCell>
-                    <TableCell>修改时间</TableCell>
-                    <TableCell align="right">操作</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {entries.length === 0 ? (
+            <>
+              <TableContainer>
+                <Table size="small">
+                  <TableHead>
                     <TableRow>
-                      <TableCell colSpan={4} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                        当前目录为空
-                      </TableCell>
+                      <TableCell>名称</TableCell>
+                      <TableCell>大小</TableCell>
+                      <TableCell>修改时间</TableCell>
+                      <TableCell align="right">操作</TableCell>
                     </TableRow>
-                  ) : (
-                    entries.map((entry) => (
-                      <TableRow key={entry.key} hover>
-                        <TableCell>
-                          <Stack direction="row" spacing={1} alignItems="center">
-                            {entry.is_dir ? (
-                              <FolderRoundedIcon color="primary" fontSize="small" />
-                            ) : (
-                              <InsertDriveFileRoundedIcon color="action" fontSize="small" />
-                            )}
-                            {entry.is_dir ? (
-                              <Link component="button" underline="hover" fontWeight={500} onClick={() => setCurPath(entry.key)}>
-                                {entry.name}
-                              </Link>
-                            ) : (
-                              <Typography variant="body2">{entry.name}</Typography>
-                            )}
-                          </Stack>
-                        </TableCell>
-                        <TableCell>{entry.is_dir ? '—' : formatBytes(entry.size)}</TableCell>
-                        <TableCell>{new Date(entry.last_modified).toLocaleString()}</TableCell>
-                        <TableCell align="right">
-                          {!entry.is_dir && (
-                            <Tooltip title="下载">
-                              <IconButton
-                                size="small"
-                                component="a"
-                                href={`/api/v1/explorer/${encodeURIComponent(bucket)}/download?path=${encodeURIComponent(entry.key)}`}
-                              >
-                                <DownloadRoundedIcon fontSize="small" />
-                              </IconButton>
-                            </Tooltip>
-                          )}
-                          <Tooltip title="删除">
-                            <IconButton size="small" color="error" onClick={() => handleDelete(entry)}>
-                              <DeleteRoundedIcon fontSize="small" />
-                            </IconButton>
-                          </Tooltip>
+                  </TableHead>
+                  <TableBody>
+                    {entries.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={4} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                          {search ? '未找到匹配的文件或目录' : '当前目录为空'}
                         </TableCell>
                       </TableRow>
-                    ))
-                  )}
-                </TableBody>
-              </Table>
-            </TableContainer>
+                    ) : (
+                      entries.map((entry) => (
+                        <TableRow key={entry.key} hover>
+                          <TableCell>
+                            <Stack direction="row" spacing={1} alignItems="center">
+                              {entry.is_dir ? (
+                                <FolderRoundedIcon color="primary" fontSize="small" />
+                              ) : (
+                                <InsertDriveFileRoundedIcon color="action" fontSize="small" />
+                              )}
+                              {entry.is_dir ? (
+                                <Link component="button" underline="hover" fontWeight={500} onClick={() => navigatePath(entry.key)}>
+                                  {entry.name}
+                                </Link>
+                              ) : (
+                                <Typography variant="body2">{entry.name}</Typography>
+                              )}
+                            </Stack>
+                          </TableCell>
+                          <TableCell>{entry.is_dir ? '—' : formatBytes(entry.size)}</TableCell>
+                          <TableCell>{new Date(entry.last_modified).toLocaleString()}</TableCell>
+                          <TableCell align="right">
+                            {!entry.is_dir && (
+                              <Tooltip title="下载">
+                                <IconButton
+                                  size="small"
+                                  component="a"
+                                  href={`/api/v1/explorer/${encodeURIComponent(bucket)}/download?path=${encodeURIComponent(entry.key)}`}
+                                >
+                                  <DownloadRoundedIcon fontSize="small" />
+                                </IconButton>
+                              </Tooltip>
+                            )}
+                            <Tooltip title="删除">
+                              <IconButton size="small" color="error" onClick={() => handleDelete(entry)}>
+                                <DeleteRoundedIcon fontSize="small" />
+                              </IconButton>
+                            </Tooltip>
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
+                  </TableBody>
+                </Table>
+              </TableContainer>
+              <TablePagination
+                component="div"
+                count={total}
+                page={page}
+                onPageChange={(_, nextPage) => setPage(nextPage)}
+                rowsPerPage={rowsPerPage}
+                onRowsPerPageChange={(e) => {
+                  setRowsPerPage(parseInt(e.target.value, 10));
+                  setPage(0);
+                }}
+                rowsPerPageOptions={[50, 100, 200]}
+                labelRowsPerPage="每页行数"
+                labelDisplayedRows={({ from, to, count }) => `第 ${from}-${to} 条，共 ${count} 条`}
+              />
+            </>
           )}
         </CardContent>
       </Card>

@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -114,8 +113,16 @@ func (s *Server) handlePutBucketCORS(w http.ResponseWriter, r *http.Request, p *
 	if _, err := s.router.Resolve(r.Context(), p, bucket, "", true); err != nil {
 		return s.writeRouterErr(w, r, err, reqID)
 	}
-	body, err := io.ReadAll(io.LimitReader(sigv4.WrapBody(r), 1024*1024))
+	body, err := readAndVerifyBody(r, 1024*1024)
 	if err != nil {
+		if errors.Is(err, sigv4.ErrContentSHA256Mismatch) {
+			s.writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", err.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, "XAmzContentSHA256Mismatch"
+		}
+		if errors.Is(err, errBodyTooLarge) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, "EntityTooLarge", err.Error(), r.URL.Path, reqID)
+			return http.StatusRequestEntityTooLarge, "EntityTooLarge"
+		}
 		s.writeError(w, http.StatusBadRequest, "MalformedXML", err.Error(), r.URL.Path, reqID)
 		return http.StatusBadRequest, "MalformedXML"
 	}
@@ -184,10 +191,12 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 	}
 
 	var filteredObjs []ObjectXML
+	var rawObjKeys []string
 	for _, o := range objects {
 		if afterKey != "" && o.Key <= afterKey {
 			continue
 		}
+		rawObjKeys = append(rawObjKeys, o.Key)
 		filteredObjs = append(filteredObjs, ObjectXML{
 			Key:          encodeKey(o.Key),
 			LastModified: o.LastModified.UTC().Format(s3TimeFormat),
@@ -198,10 +207,12 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 	}
 
 	var filteredCP []CommonPrefix
+	var rawCPs []string
 	for _, cp := range commonPrefixes {
 		if afterKey != "" && cp <= afterKey {
 			continue
 		}
+		rawCPs = append(rawCPs, cp)
 		filteredCP = append(filteredCP, CommonPrefix{Prefix: encodeKey(cp)})
 	}
 
@@ -215,11 +226,11 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 		if len(filteredObjs) >= maxKeys {
 			filteredObjs = filteredObjs[:maxKeys]
 			filteredCP = nil
-			nextMarker = filteredObjs[len(filteredObjs)-1].Key
+			nextMarker = rawObjKeys[maxKeys-1]
 		} else {
 			rem := maxKeys - len(filteredObjs)
 			filteredCP = filteredCP[:rem]
-			nextMarker = filteredCP[len(filteredCP)-1].Prefix
+			nextMarker = rawCPs[rem-1]
 		}
 	}
 
@@ -270,8 +281,16 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 }
 
 func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, p *vfs.Principal, bucket, reqID string) (int, string) {
-	body, err := io.ReadAll(io.LimitReader(sigv4.WrapBody(r), 4*1024*1024))
+	body, err := readAndVerifyBody(r, 4*1024*1024)
 	if err != nil {
+		if errors.Is(err, sigv4.ErrContentSHA256Mismatch) {
+			s.writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", err.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, "XAmzContentSHA256Mismatch"
+		}
+		if errors.Is(err, errBodyTooLarge) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, "EntityTooLarge", err.Error(), r.URL.Path, reqID)
+			return http.StatusRequestEntityTooLarge, "EntityTooLarge"
+		}
 		s.writeError(w, http.StatusBadRequest, "MalformedXML", err.Error(), r.URL.Path, reqID)
 		return http.StatusBadRequest, "MalformedXML"
 	}

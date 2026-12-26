@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/cipher"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -20,6 +22,7 @@ var (
 	ErrNotFound           = errors.New("not found")
 	ErrConflict           = errors.New("conflict")
 	ErrRegistrationClosed = errors.New("registration closed")
+	ErrLastAdmin          = errors.New("cannot remove or demote last enabled admin")
 )
 
 // Channel represents a configured backend storage provider (backed by rclone).
@@ -128,6 +131,7 @@ type AdminUser struct {
 	PassportSubjectID   string    `json:"passport_subject_id,omitempty"`
 	PassportSubjectType string    `json:"passport_subject_type,omitempty"`
 	PassportSubjectName string    `json:"passport_subject_name,omitempty"`
+	TokenVersion        int       `json:"-"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
 }
@@ -145,8 +149,10 @@ type PassportSession struct {
 
 // Store wraps SQLite (default) or MySQL persistence for all KumaFS metadata and audit logs.
 type Store struct {
-	db     *sql.DB
-	driver string // "sqlite" | "mysql"
+	db       *sql.DB
+	driver   string // "sqlite" | "mysql"
+	cipherMu sync.RWMutex
+	cipher   cipher.AEAD
 }
 
 // Open opens a SQLite database at dbPath (convenience wrapper).
@@ -414,7 +420,7 @@ func (s *Store) migrateMySQL() error {
 			id VARCHAR(64) NOT NULL PRIMARY KEY,
 			name VARCHAR(191) NOT NULL,
 			access_key VARCHAR(191) NOT NULL UNIQUE,
-			secret_key VARCHAR(255) NOT NULL,
+			secret_key TEXT NOT NULL,
 			protocols_json TEXT NOT NULL,
 			permissions_json LONGTEXT NOT NULL,
 			ssh_public_keys LONGTEXT NOT NULL,
@@ -508,20 +514,34 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
-	return val, err
+	if err != nil {
+		return "", err
+	}
+	if encryptedSettingKeys[key] || isEncrypted(val) {
+		return s.decryptString(val)
+	}
+	return val, nil
 }
 
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 	now := time.Now().Unix()
+	stored := value
+	if encryptedSettingKeys[key] && value != "" {
+		var err error
+		stored, err = s.encryptString(value)
+		if err != nil {
+			return err
+		}
+	}
 	if s.driver == "mysql" {
 		_, err := s.db.ExecContext(ctx,
 			"INSERT INTO settings (`key`, value, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)",
-			key, value, now)
+			key, stored, now)
 		return err
 	}
 	_, err := s.db.ExecContext(ctx,
 		"INSERT INTO settings (`key`, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(`key`) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-		key, value, now)
+		key, stored, now)
 	return err
 }
 
@@ -536,7 +556,7 @@ func (s *Store) CountAdminUsers(ctx context.Context) (int, error) {
 func (s *Store) GetAdminUser(ctx context.Context, username string) (*AdminUser, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, username, display_name, password_hash, role, enabled,
-		       passport_subject_id, passport_subject_type, passport_subject_name,
+		       passport_subject_id, passport_subject_type, passport_subject_name, token_version,
 		       created_at, updated_at
 		FROM admin_users WHERE username = ?`, username)
 	return scanAdminUser(row)
@@ -547,21 +567,21 @@ func (s *Store) UpsertAdminUser(ctx context.Context, username, passwordHash stri
 	newID := uuid.NewString()
 	if s.driver == "mysql" {
 		_, err := s.db.ExecContext(ctx, `
-			INSERT INTO admin_users (id, username, display_name, password_hash, role, enabled, created_at, updated_at)
-			VALUES (?, ?, '', ?, 'admin', 1, ?, ?)
-			ON DUPLICATE KEY UPDATE password_hash = VALUES(password_hash), role = 'admin', enabled = 1, updated_at = VALUES(updated_at)`,
+			INSERT INTO admin_users (id, username, display_name, password_hash, role, enabled, token_version, created_at, updated_at)
+			VALUES (?, ?, '', ?, 'admin', 1, 1, ?, ?)
+			ON DUPLICATE KEY UPDATE password_hash = VALUES(password_hash), role = 'admin', enabled = 1, token_version = token_version + 1, updated_at = VALUES(updated_at)`,
 			newID, username, passwordHash, now, now)
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO admin_users (id, username, display_name, password_hash, role, enabled, created_at, updated_at)
-		VALUES (?, ?, '', ?, 'admin', 1, ?, ?)
-		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, role = 'admin', enabled = 1, updated_at = excluded.updated_at`,
+		INSERT INTO admin_users (id, username, display_name, password_hash, role, enabled, token_version, created_at, updated_at)
+		VALUES (?, ?, '', ?, 'admin', 1, 1, ?, ?)
+		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, role = 'admin', enabled = 1, token_version = token_version + 1, updated_at = excluded.updated_at`,
 		newID, username, passwordHash, now, now)
 	return err
 }
 
-// RenameAdminUser atomically updates an admin's username and/or password hash.
+// RenameAdminUser atomically updates an admin's username and/or password hash and revokes existing sessions.
 func (s *Store) RenameAdminUser(ctx context.Context, oldUsername, newUsername, passwordHash string) error {
 	oldUsername = strings.TrimSpace(oldUsername)
 	newUsername = strings.TrimSpace(newUsername)
@@ -570,7 +590,7 @@ func (s *Store) RenameAdminUser(ctx context.Context, oldUsername, newUsername, p
 	}
 	now := time.Now().Unix()
 	if oldUsername == newUsername {
-		res, err := s.db.ExecContext(ctx, `UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE username = ?`,
+		res, err := s.db.ExecContext(ctx, `UPDATE admin_users SET password_hash = ?, token_version = token_version + 1, updated_at = ? WHERE username = ?`,
 			passwordHash, now, oldUsername)
 		if err != nil {
 			return err
@@ -594,7 +614,7 @@ func (s *Store) RenameAdminUser(ctx context.Context, oldUsername, newUsername, p
 	if exists > 0 {
 		return fmt.Errorf("%w: username %q already exists", ErrConflict, newUsername)
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE admin_users SET username = ?, password_hash = ?, updated_at = ? WHERE username = ?`,
+	res, err := tx.ExecContext(ctx, `UPDATE admin_users SET username = ?, password_hash = ?, token_version = token_version + 1, updated_at = ? WHERE username = ?`,
 		newUsername, passwordHash, now, oldUsername)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -619,13 +639,17 @@ func (s *Store) CreateChannel(ctx context.Context, ch *Channel) error {
 	if err != nil {
 		return err
 	}
+	storedCfg, err := s.encryptString(string(cfgJSON))
+	if err != nil {
+		return err
+	}
 	if ch.Status == "" {
 		ch.Status = "unknown"
 	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO channels (id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ch.ID, ch.OwnerID, ch.Name, ch.Provider, ch.RootPath, string(cfgJSON), boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, now)
+		ch.ID, ch.OwnerID, ch.Name, ch.Provider, ch.RootPath, storedCfg, boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, now)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: channel name %q already exists", ErrConflict, ch.Name)
 	}
@@ -645,10 +669,14 @@ func (s *Store) UpdateChannel(ctx context.Context, ch *Channel) error {
 	if err != nil {
 		return err
 	}
+	storedCfg, err := s.encryptString(string(cfgJSON))
+	if err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE channels SET owner_id = ?, name = ?, provider = ?, root_path = ?, config_json = ?, enabled = ?, status = ?, status_msg = ?, updated_at = ?
 		WHERE id = ?`,
-		ch.OwnerID, ch.Name, ch.Provider, ch.RootPath, string(cfgJSON), boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, ch.ID)
+		ch.OwnerID, ch.Name, ch.Provider, ch.RootPath, storedCfg, boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, ch.ID)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: channel name %q already exists", ErrConflict, ch.Name)
 	}
@@ -670,21 +698,43 @@ func (s *Store) UpdateChannelStatus(ctx context.Context, id, status, statusMsg s
 }
 
 func (s *Store) UpdateChannelConfigKey(ctx context.Context, id, key, value string) error {
-	ch, err := s.GetChannel(ctx, id)
-	if err != nil {
-		return err
-	}
-	if ch.Config == nil {
-		ch.Config = map[string]string{}
-	}
-	ch.Config[key] = value
-	cfgJSON, err := json.Marshal(ch.Config)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `UPDATE channels SET config_json = ?, updated_at = ? WHERE id = ?`,
-		string(cfgJSON), time.Now().Unix(), id)
-	return err
+	return s.withMySQLNamedLock(ctx, "kumafs_channel_cfg_"+id, func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		var rawCfg string
+		if err := tx.QueryRowContext(ctx, `SELECT config_json FROM channels WHERE id = ?`, id).Scan(&rawCfg); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		cfgMap := map[string]string{}
+		if rawCfg != "" {
+			plain, err := s.decryptString(rawCfg)
+			if err != nil {
+				return err
+			}
+			_ = json.Unmarshal([]byte(plain), &cfgMap)
+		}
+		cfgMap[key] = value
+		cfgJSON, err := json.Marshal(cfgMap)
+		if err != nil {
+			return err
+		}
+		storedCfg, err := s.encryptString(string(cfgJSON))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE channels SET config_json = ?, updated_at = ? WHERE id = ?`,
+			storedCfg, time.Now().Unix(), id); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 func (s *Store) DeleteChannel(ctx context.Context, id string) error {
@@ -709,14 +759,14 @@ func (s *Store) GetChannel(ctx context.Context, id string) (*Channel, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
 		FROM channels WHERE id = ?`, id)
-	return scanChannel(row)
+	return s.scanChannel(row)
 }
 
 func (s *Store) GetChannelByName(ctx context.Context, name string) (*Channel, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
 		FROM channels WHERE name = ?`, name)
-	return scanChannel(row)
+	return s.scanChannel(row)
 }
 
 func (s *Store) ListChannels(ctx context.Context) ([]*Channel, error) {
@@ -729,7 +779,7 @@ func (s *Store) ListChannels(ctx context.Context) ([]*Channel, error) {
 	defer rows.Close()
 	var out []*Channel
 	for rows.Next() {
-		ch, err := scanChannel(rows)
+		ch, err := s.scanChannel(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -748,7 +798,7 @@ func (s *Store) ListChannelsByOwner(ctx context.Context, ownerID string) ([]*Cha
 	defer rows.Close()
 	var out []*Channel
 	for rows.Next() {
-		ch, err := scanChannel(rows)
+		ch, err := s.scanChannel(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -763,7 +813,7 @@ func (s *Store) CountChannels(ctx context.Context) (int, error) {
 	return n, err
 }
 
-func scanChannel(row rowScanner) (*Channel, error) {
+func (s *Store) scanChannel(row rowScanner) (*Channel, error) {
 	var ch Channel
 	var cfgJSON string
 	var enabled int
@@ -777,7 +827,11 @@ func scanChannel(row rowScanner) (*Channel, error) {
 	ch.Enabled = enabled != 0
 	ch.Config = map[string]string{}
 	if cfgJSON != "" {
-		_ = json.Unmarshal([]byte(cfgJSON), &ch.Config)
+		plain, err := s.decryptString(cfgJSON)
+		if err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(plain), &ch.Config)
 	}
 	ch.CreatedAt = time.Unix(created, 0).UTC()
 	ch.UpdatedAt = time.Unix(updated, 0).UTC()
@@ -922,10 +976,14 @@ func (s *Store) CreateCredential(ctx context.Context, c *Credential) error {
 	if err != nil {
 		return err
 	}
+	storedSecret, err := s.encryptString(c.SecretKey)
+	if err != nil {
+		return err
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO credentials (id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		c.ID, c.OwnerID, c.Name, c.AccessKey, c.SecretKey, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, now)
+		c.ID, c.OwnerID, c.Name, c.AccessKey, storedSecret, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, now)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: access_key %q already exists", ErrConflict, c.AccessKey)
 	}
@@ -952,10 +1010,14 @@ func (s *Store) UpdateCredential(ctx context.Context, c *Credential) error {
 	if err != nil {
 		return err
 	}
+	storedSecret, err := s.encryptString(c.SecretKey)
+	if err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE credentials SET owner_id = ?, name = ?, access_key = ?, secret_key = ?, protocols_json = ?, permissions_json = ?, ssh_public_keys = ?, enabled = ?, updated_at = ?
 		WHERE id = ?`,
-		c.OwnerID, c.Name, c.AccessKey, c.SecretKey, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, c.ID)
+		c.OwnerID, c.Name, c.AccessKey, storedSecret, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, c.ID)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: access_key %q already exists", ErrConflict, c.AccessKey)
 	}
@@ -988,14 +1050,14 @@ func (s *Store) GetCredential(ctx context.Context, id string) (*Credential, erro
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
 		FROM credentials WHERE id = ?`, id)
-	return scanCredential(row)
+	return s.scanCredential(row)
 }
 
 func (s *Store) GetCredentialByAccessKey(ctx context.Context, accessKey string) (*Credential, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
 		FROM credentials WHERE access_key = ?`, accessKey)
-	return scanCredential(row)
+	return s.scanCredential(row)
 }
 
 func (s *Store) ListCredentials(ctx context.Context) ([]*Credential, error) {
@@ -1008,7 +1070,7 @@ func (s *Store) ListCredentials(ctx context.Context) ([]*Credential, error) {
 	defer rows.Close()
 	var out []*Credential
 	for rows.Next() {
-		c, err := scanCredential(rows)
+		c, err := s.scanCredential(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1027,7 +1089,7 @@ func (s *Store) ListCredentialsByOwner(ctx context.Context, ownerID string) ([]*
 	defer rows.Close()
 	var out []*Credential
 	for rows.Next() {
-		c, err := scanCredential(rows)
+		c, err := s.scanCredential(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1036,7 +1098,7 @@ func (s *Store) ListCredentialsByOwner(ctx context.Context, ownerID string) ([]*
 	return out, rows.Err()
 }
 
-func scanCredential(row rowScanner) (*Credential, error) {
+func (s *Store) scanCredential(row rowScanner) (*Credential, error) {
 	var c Credential
 	var protoJSON, permJSON string
 	var enabled int
@@ -1046,6 +1108,13 @@ func scanCredential(row rowScanner) (*Credential, error) {
 			return nil, ErrNotFound
 		}
 		return nil, err
+	}
+	if c.SecretKey != "" {
+		plain, err := s.decryptString(c.SecretKey)
+		if err != nil {
+			return nil, err
+		}
+		c.SecretKey = plain
 	}
 	c.Enabled = enabled != 0
 	c.Protocols = []string{}
@@ -1112,8 +1181,9 @@ func (s *Store) ListActiveUploads(ctx context.Context, bucket, prefix string) ([
 		args = append(args, bucket)
 	}
 	if prefix != "" {
-		query += ` AND object_key LIKE ?`
-		args = append(args, prefix+"%")
+		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)
+		query += ` AND object_key LIKE ? ESCAPE '\'`
+		args = append(args, esc+"%")
 	}
 	query += ` ORDER BY created_at ASC`
 

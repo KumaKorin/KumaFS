@@ -166,13 +166,30 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, p *vfs.
 	}
 	decodedLen := sigv4.DecodedContentLength(r)
 	bodyReader := sigv4.WrapBody(r)
+	pv, _ := bodyReader.(sigv4.PayloadVerifier)
+	if decodedLen == 0 && pv != nil {
+		if verr := pv.Verify(); verr != nil {
+			s.writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", verr.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, 0, "XAmzContentSHA256Mismatch"
+		}
+	}
 
 	transfer := s.router.Metrics().BeginTransfer("s3", "upload", bucket, key, p.AccessKey)
 	defer s.router.Metrics().EndTransfer(transfer)
 
 	cr := &countingReader{r: bodyReader, transfer: transfer}
 	meta, etag, err := s.router.PutStream(r.Context(), p, bucket, key, cr, decodedLen, ct, time.Now().UTC())
+	if err == nil && pv != nil {
+		if verr := pv.Verify(); verr != nil {
+			_ = s.router.DeleteObject(r.Context(), p, bucket, key, true)
+			err = verr
+		}
+	}
 	if err != nil {
+		if errors.Is(err, sigv4.ErrContentSHA256Mismatch) {
+			s.writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", err.Error(), r.URL.Path, reqID)
+			return http.StatusBadRequest, cr.n, "XAmzContentSHA256Mismatch"
+		}
 		st, code := s.writeRouterErr(w, r, err, reqID)
 		return st, cr.n, code
 	}

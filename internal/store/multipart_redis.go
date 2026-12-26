@@ -73,7 +73,7 @@ func (r *RedisMultipartStore) CreateUpload(ctx context.Context, u *UploadRecord)
 	if err != nil {
 		return err
 	}
-	pipe := r.client.Pipeline()
+	pipe := r.client.TxPipeline()
 	pipe.Set(ctx, r.uploadKey(u.UploadID), data, r.ttl)
 	pipe.SAdd(ctx, r.activeSetKey(), u.UploadID)
 	_, err = pipe.Exec(ctx)
@@ -95,40 +95,57 @@ func (r *RedisMultipartStore) GetUpload(ctx context.Context, uploadID string) (*
 	return &u, nil
 }
 
-func (r *RedisMultipartStore) saveUpload(ctx context.Context, u *UploadRecord) error {
-	u.UpdatedAt = time.Now().UTC()
-	data, err := json.Marshal(u)
-	if err != nil {
-		return err
+func (r *RedisMultipartStore) updateUploadAtomic(ctx context.Context, uploadID string, mutate func(*UploadRecord)) error {
+	uKey := r.uploadKey(uploadID)
+	pKey := r.partsKey(uploadID)
+	for attempt := 0; attempt < 8; attempt++ {
+		err := r.client.Watch(ctx, func(tx *redis.Tx) error {
+			raw, gerr := tx.Get(ctx, uKey).Bytes()
+			if errors.Is(gerr, redis.Nil) {
+				return ErrNotFound
+			}
+			if gerr != nil {
+				return gerr
+			}
+			var u UploadRecord
+			if err := json.Unmarshal(raw, &u); err != nil {
+				return err
+			}
+			mutate(&u)
+			u.UpdatedAt = time.Now().UTC()
+			data, err := json.Marshal(&u)
+			if err != nil {
+				return err
+			}
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Set(ctx, uKey, data, r.ttl)
+				pipe.Expire(ctx, pKey, r.ttl)
+				return nil
+			})
+			return err
+		}, uKey)
+		if !errors.Is(err, redis.TxFailedErr) {
+			return err
+		}
 	}
-	pipe := r.client.Pipeline()
-	pipe.Set(ctx, r.uploadKey(u.UploadID), data, r.ttl)
-	pipe.Expire(ctx, r.partsKey(u.UploadID), r.ttl)
-	_, err = pipe.Exec(ctx)
-	return err
+	return errors.New("redis upload update conflict: exceeded retries")
 }
 
 func (r *RedisMultipartStore) UpdateUploadProgress(ctx context.Context, uploadID string, nextPart int, flushedBytes int64) error {
-	u, err := r.GetUpload(ctx, uploadID)
-	if err != nil {
-		return err
-	}
-	u.NextPartToFlush = nextPart
-	u.FlushedBytes = flushedBytes
-	return r.saveUpload(ctx, u)
+	return r.updateUploadAtomic(ctx, uploadID, func(u *UploadRecord) {
+		u.NextPartToFlush = nextPart
+		u.FlushedBytes = flushedBytes
+	})
 }
 
 func (r *RedisMultipartStore) UpdateUploadStatus(ctx context.Context, uploadID, status string) error {
-	u, err := r.GetUpload(ctx, uploadID)
-	if err != nil {
-		return err
-	}
-	u.Status = status
-	return r.saveUpload(ctx, u)
+	return r.updateUploadAtomic(ctx, uploadID, func(u *UploadRecord) {
+		u.Status = status
+	})
 }
 
 func (r *RedisMultipartStore) DeleteUpload(ctx context.Context, uploadID string) error {
-	pipe := r.client.Pipeline()
+	pipe := r.client.TxPipeline()
 	pipe.Del(ctx, r.uploadKey(uploadID), r.partsKey(uploadID))
 	pipe.SRem(ctx, r.activeSetKey(), uploadID)
 	_, err := pipe.Exec(ctx)
@@ -189,33 +206,85 @@ func (r *RedisMultipartStore) ListExpiredUploads(ctx context.Context, cutoff tim
 }
 
 func (r *RedisMultipartStore) UpsertPart(ctx context.Context, p *PartRecord) error {
-	p.UpdatedAt = time.Now().UTC()
-	data, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
+	uKey := r.uploadKey(p.UploadID)
+	pKey := r.partsKey(p.UploadID)
 	field := strconv.Itoa(p.PartNumber)
-	pipe := r.client.Pipeline()
-	pipe.HSet(ctx, r.partsKey(p.UploadID), field, data)
-	pipe.Expire(ctx, r.partsKey(p.UploadID), r.ttl)
-	_, err = pipe.Exec(ctx)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 8; attempt++ {
+		err := r.client.Watch(ctx, func(tx *redis.Tx) error {
+			raw, gerr := tx.Get(ctx, uKey).Bytes()
+			if errors.Is(gerr, redis.Nil) {
+				// Prevent resurrecting mp:p:<uploadID> after upload deletion/TTL expiry.
+				return ErrNotFound
+			}
+			if gerr != nil {
+				return gerr
+			}
+			var u UploadRecord
+			if err := json.Unmarshal(raw, &u); err != nil {
+				return err
+			}
+			p.UpdatedAt = time.Now().UTC()
+			pData, err := json.Marshal(p)
+			if err != nil {
+				return err
+			}
+			u.UpdatedAt = p.UpdatedAt
+			uData, err := json.Marshal(&u)
+			if err != nil {
+				return err
+			}
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.HSet(ctx, pKey, field, pData)
+				pipe.Expire(ctx, pKey, r.ttl)
+				pipe.Set(ctx, uKey, uData, r.ttl)
+				return nil
+			})
+			return err
+		}, uKey)
+		if !errors.Is(err, redis.TxFailedErr) {
+			return err
+		}
 	}
-	if u, gerr := r.GetUpload(ctx, p.UploadID); gerr == nil {
-		_ = r.saveUpload(ctx, u)
-	}
-	return nil
+	return errors.New("redis part upsert conflict: exceeded retries")
 }
 
 func (r *RedisMultipartStore) MarkPartFlushed(ctx context.Context, uploadID string, partNumber int) error {
-	p, err := r.GetPart(ctx, uploadID, partNumber)
-	if err != nil {
-		return err
+	uKey := r.uploadKey(uploadID)
+	pKey := r.partsKey(uploadID)
+	field := strconv.Itoa(partNumber)
+	for attempt := 0; attempt < 8; attempt++ {
+		err := r.client.Watch(ctx, func(tx *redis.Tx) error {
+			pRaw, gerr := tx.HGet(ctx, pKey, field).Bytes()
+			if errors.Is(gerr, redis.Nil) {
+				return ErrNotFound
+			}
+			if gerr != nil {
+				return gerr
+			}
+			var p PartRecord
+			if err := json.Unmarshal(pRaw, &p); err != nil {
+				return err
+			}
+			p.State = "flushed"
+			p.TempPath = ""
+			p.UpdatedAt = time.Now().UTC()
+			pData, err := json.Marshal(&p)
+			if err != nil {
+				return err
+			}
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.HSet(ctx, pKey, field, pData)
+				pipe.Expire(ctx, pKey, r.ttl)
+				pipe.Expire(ctx, uKey, r.ttl)
+				return nil
+			})
+			return err
+		}, pKey)
+		if !errors.Is(err, redis.TxFailedErr) {
+			return err
+		}
 	}
-	p.State = "flushed"
-	p.TempPath = ""
-	return r.UpsertPart(ctx, p)
+	return errors.New("redis mark flushed conflict: exceeded retries")
 }
 
 func (r *RedisMultipartStore) GetPart(ctx context.Context, uploadID string, partNumber int) (*PartRecord, error) {

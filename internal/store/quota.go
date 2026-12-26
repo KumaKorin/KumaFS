@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"path/filepath"
 	"sync"
@@ -77,8 +78,8 @@ func (q *DiskQuota) Snapshot() QuotaStats {
 
 // Reserve reserves `bytes` from the temp disk quota.
 func (q *DiskQuota) Reserve(ctx context.Context, bytes int64, backpressureWait time.Duration) error {
-	if bytes < 0 {
-		bytes = 0
+	if bytes <= 0 {
+		return nil
 	}
 	if bytes > q.hardLimit {
 		return ErrTempDiskFull
@@ -138,4 +139,76 @@ func (q *DiskQuota) Release(bytes int64) {
 		return
 	}
 	q.Adjust(-bytes)
+}
+
+// QuotaWriter wraps an io.Writer and reserves DiskQuota incrementally as bytes are written,
+// preventing unknown-size streams from bypassing soft/hard disk limits.
+type QuotaWriter struct {
+	ctx      context.Context
+	quota    *DiskQuota
+	w        io.Writer
+	wait     time.Duration
+	chunk    int64
+	reserved int64
+	written  int64
+}
+
+func NewQuotaWriter(ctx context.Context, q *DiskQuota, w io.Writer, initialReserved int64, wait time.Duration) *QuotaWriter {
+	if wait <= 0 {
+		wait = 30 * time.Second
+	}
+	return &QuotaWriter{
+		ctx:      ctx,
+		quota:    q,
+		w:        w,
+		wait:     wait,
+		chunk:    1024 * 1024,
+		reserved: initialReserved,
+	}
+}
+
+func (qw *QuotaWriter) Write(p []byte) (int, error) {
+	needTotal := qw.written + int64(len(p))
+	if needTotal > qw.reserved {
+		extra := needTotal - qw.reserved
+		if extra < qw.chunk && qw.quota.HardLimit() >= qw.chunk {
+			// Reserve in 1 MiB steps when feasible so we don't lock quota on every 32 KiB buffer.
+			if qw.reserved+qw.chunk <= qw.quota.HardLimit() {
+				extra = qw.chunk
+			}
+		}
+		if err := qw.quota.Reserve(qw.ctx, extra, qw.wait); err != nil {
+			// Fallback to exact need if chunk step exceeded remaining room.
+			exact := needTotal - qw.reserved
+			if extra != exact {
+				if err2 := qw.quota.Reserve(qw.ctx, exact, qw.wait); err2 != nil {
+					return 0, err2
+				}
+				extra = exact
+			} else {
+				return 0, err
+			}
+		}
+		qw.reserved += extra
+	}
+	n, err := qw.w.Write(p)
+	qw.written += int64(n)
+	return n, err
+}
+
+// Finalize reconciles reserved quota down to actual bytes written.
+func (qw *QuotaWriter) Finalize() int64 {
+	if qw.reserved != qw.written {
+		qw.quota.Adjust(qw.written - qw.reserved)
+		qw.reserved = qw.written
+	}
+	return qw.written
+}
+
+// Rollback releases all reserved quota (call on failed write after removing the temp file).
+func (qw *QuotaWriter) Rollback() {
+	if qw.reserved > 0 {
+		qw.quota.Release(qw.reserved)
+		qw.reserved = 0
+	}
 }

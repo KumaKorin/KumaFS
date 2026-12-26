@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -26,6 +28,7 @@ import (
 
 	"kumafs/internal/backend"
 	"kumafs/internal/config"
+	"kumafs/internal/ratelimit"
 	"kumafs/internal/s3api"
 	"kumafs/internal/store"
 	"kumafs/internal/vfs"
@@ -47,57 +50,121 @@ var (
 	bucketNameRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 )
 
+type explorerCacheEntry struct {
+	entries   []*backend.EntryMeta
+	expiresAt time.Time
+}
+
+const (
+	explorerCacheTTL        = 30 * time.Second
+	explorerCacheMaxEntries = 64
+)
+
 // Server exposes the WebAdmin REST API (`/api/v1/...`) and embedded MUI MD3 SPA.
 type Server struct {
-	version        string
-	cfg            *config.Config
-	store          *store.Store
-	router         *vfs.Router
-	s3Srv          *s3api.Server
-	quota          *store.DiskQuota
-	multipartStore string
+	version           string
+	cfg               *config.Config
+	store             *store.Store
+	router            *vfs.Router
+	s3Srv             *s3api.Server
+	quota             *store.DiskQuota
+	multipartStore    string
 	logger            *slog.Logger
 	jwtSecret         []byte
 	passportVerifyTTL time.Duration
+	trustedProxies    []*net.IPNet
+	authLimiter       *ratelimit.Limiter
 	rotateLocks       sync.Map
+	explorerCacheMu   sync.Mutex
+	explorerCache     map[string]explorerCacheEntry
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	bgWG              sync.WaitGroup
 	mux               *http.ServeMux
 }
 
 func NewServer(version string, cfg *config.Config, st *store.Store, router *vfs.Router, s3Srv *s3api.Server, quota *store.DiskQuota, multipartStore string, logger *slog.Logger) (*Server, error) {
 	secretStr, err := st.GetSetting(context.Background(), settingJWTSecret)
-	if err != nil || len(secretStr) < 32 {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if errors.Is(err, store.ErrNotFound) || len(secretStr) < 32 {
 		b := make([]byte, 32)
 		_, _ = rand.Read(b)
 		secretStr = hex.EncodeToString(b)
-		_ = st.SetSetting(context.Background(), settingJWTSecret, secretStr)
+		if serr := st.SetSetting(context.Background(), settingJWTSecret, secretStr); serr != nil {
+			return nil, serr
+		}
 	}
 	if multipartStore == "" {
 		multipartStore = st.Driver()
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		version:        version,
-		cfg:            cfg,
-		store:          st,
-		router:         router,
-		s3Srv:          s3Srv,
-		quota:          quota,
-		multipartStore: multipartStore,
+		version:           version,
+		cfg:               cfg,
+		store:             st,
+		router:            router,
+		s3Srv:             s3Srv,
+		quota:             quota,
+		multipartStore:    multipartStore,
 		logger:            logger,
 		jwtSecret:         []byte(secretStr),
 		passportVerifyTTL: 180 * time.Second,
+		trustedProxies:    ratelimit.MustParseTrustedProxies(cfg.TrustedProxies),
+		authLimiter:       ratelimit.NewLimiter(10, 15),
+		explorerCache:     make(map[string]explorerCacheEntry),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 		mux:               http.NewServeMux(),
 	}
 	s.applySavedSettings(context.Background())
 	s.routes()
+	s.bgWG.Add(1)
+	go s.passportSessionSweeper()
 	return s, nil
 }
 
-func (s *Server) recordAudit(r *http.Request, principal, action, bucket, key string, status int, bytes int64, errMsg string) {
-	remote := ""
-	if r != nil {
-		remote = r.RemoteAddr
+// Close stops background admin housekeeping goroutines cleanly.
+func (s *Server) Close() {
+	if s.bgCancel != nil {
+		s.bgCancel()
 	}
+	s.bgWG.Wait()
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	return ratelimit.ClientIP(r, s.trustedProxies)
+}
+
+func (s *Server) allowAuthRequest(w http.ResponseWriter, r *http.Request) bool {
+	ok, retry := s.authLimiter.AllowWait(s.clientIP(r))
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeErr(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
+		return false
+	}
+	return true
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   ratelimit.IsHTTPS(r, s.trustedProxies),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+}
+
+func (s *Server) recordAudit(r *http.Request, principal, action, bucket, key string, status int, bytes int64, errMsg string) {
+	remote := s.clientIP(r)
 	s.router.Metrics().Record(&store.AuditLog{
 		Protocol:   "admin",
 		Action:     action,
@@ -138,6 +205,18 @@ func (s *Server) applySavedSettings(ctx context.Context) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", "KumaFS")
+	if r.Body != nil && strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		var maxBody int64 = 1 << 20 // 1 MiB default for JSON control-plane endpoints
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/v1/explorer/") && strings.HasSuffix(r.URL.Path, "/upload"):
+			maxBody = 256 << 20 // 256 MiB cap for browser explorer uploads
+		case r.URL.Path == "/api/v1/channels/import-rclone":
+			maxBody = 4 << 20 // 4 MiB for bulk rclone.conf import
+		case strings.HasPrefix(r.URL.Path, "/api/v1/auth/"):
+			maxBody = 64 << 10 // 64 KiB for auth/login/register/profile/password payloads
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -224,6 +303,7 @@ type sessionPayload struct {
 	Role    string `json:"r,omitempty"`
 	SID     string `json:"sid,omitempty"`
 	AuthVia string `json:"via,omitempty"`
+	TV      int    `json:"tv,omitempty"`
 	Exp     int64  `json:"e"`
 }
 
@@ -231,7 +311,7 @@ func canManageResource(u *store.AdminUser, ownerID string) bool {
 	if u == nil {
 		return false
 	}
-	return ownerID == u.ID || (u.Role == "admin" && ownerID == "")
+	return ownerID != "" && ownerID == u.ID
 }
 
 func (s *Server) listChannelsForUser(ctx context.Context, u *store.AdminUser) ([]*store.Channel, error) {
@@ -303,12 +383,17 @@ func (s *Server) signToken(u *store.AdminUser) string {
 }
 
 func (s *Server) signSessionToken(u *store.AdminUser, sid, authVia string) string {
+	tv := u.TokenVersion
+	if tv < 1 {
+		tv = 1
+	}
 	p := sessionPayload{
 		UID:     u.ID,
 		User:    u.Username,
 		Role:    u.Role,
 		SID:     sid,
 		AuthVia: authVia,
+		TV:      tv,
 		Exp:     time.Now().Add(sessionTTL).Unix(),
 	}
 	raw, _ := json.Marshal(p)
@@ -341,42 +426,75 @@ func (s *Server) verifyToken(tok string) (*sessionPayload, bool) {
 	return &p, true
 }
 
+type sessionPayloadCtxKey struct{}
+
+func sessionPayloadFromContext(r *http.Request) *sessionPayload {
+	if p, ok := r.Context().Value(sessionPayloadCtxKey{}).(*sessionPayload); ok {
+		return p
+	}
+	return nil
+}
+
+func extractSessionToken(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value
+	}
+	authHdr := r.Header.Get("Authorization")
+	if strings.HasPrefix(authHdr, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+	}
+	return ""
+}
+
+func (s *Server) authenticateRequest(r *http.Request) (*sessionPayload, *store.AdminUser, bool) {
+	tok := extractSessionToken(r)
+	p, ok := s.verifyToken(tok)
+	if !ok {
+		return nil, nil, false
+	}
+	var u *store.AdminUser
+	var err error
+	if p.UID != "" {
+		u, err = s.store.GetUserByID(r.Context(), p.UID)
+	} else {
+		u, err = s.store.GetAdminUser(r.Context(), p.User)
+	}
+	if err != nil || !u.Enabled {
+		return nil, nil, false
+	}
+	tokTV := p.TV
+	if tokTV < 1 {
+		tokTV = 1
+	}
+	curTV := u.TokenVersion
+	if curTV < 1 {
+		curTV = 1
+	}
+	if tokTV != curTV {
+		return nil, nil, false
+	}
+	return p, u, true
+}
+
 func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *store.AdminUser)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := ""
-		if c, err := r.Cookie(sessionCookieName); err == nil {
-			tok = c.Value
-		}
-		if tok == "" {
-			authHdr := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHdr, "Bearer ") {
-				tok = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
-			}
-		}
-		p, ok := s.verifyToken(tok)
+		p, u, ok := s.authenticateRequest(r)
 		if !ok {
+			if tok := extractSessionToken(r); tok != "" {
+				s.clearCookie(w, r, sessionCookieName)
+			}
 			writeErr(w, http.StatusUnauthorized, "未登录或会话已过期")
-			return
-		}
-		var u *store.AdminUser
-		var err error
-		if p.UID != "" {
-			u, err = s.store.GetUserByID(r.Context(), p.UID)
-		} else {
-			u, err = s.store.GetAdminUser(r.Context(), p.User)
-		}
-		if err != nil || !u.Enabled {
-			writeErr(w, http.StatusUnauthorized, "账号不存在、已禁用或会话已失效")
 			return
 		}
 		if p.AuthVia == "passport" {
 			if !s.verifyPassportSession(r, p, u) {
-				clearCookie(w, sessionCookieName)
+				s.clearCookie(w, r, sessionCookieName)
 				writeErr(w, http.StatusUnauthorized, "MIAOMC Passport 授权已失效，请重新登录")
 				return
 			}
 		}
-		next(w, r, u)
+		ctx := context.WithValue(r.Context(), sessionPayloadCtxKey{}, p)
+		next(w, r.WithContext(ctx), u)
 	}
 }
 
@@ -391,6 +509,9 @@ func (s *Server) requireAdmin(next func(http.ResponseWriter, *http.Request, *sto
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthRequest(w, r) {
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -422,14 +543,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := s.signToken(u)
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(sessionTTL.Seconds()),
-	})
+	s.setSessionCookie(w, r, tok)
 	s.recordAudit(r, u.Username, "AdminLogin", "", "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":                    u.ID,
@@ -445,17 +559,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	user := "unknown"
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		if p, ok := s.verifyToken(c.Value); ok {
-			user = p.User
+	if tok := extractSessionToken(r); tok != "" {
+		if p, ok := s.verifyToken(tok); ok {
 			if p.SID != "" {
 				_ = s.store.DeletePassportSession(r.Context(), p.SID)
+				s.rotateLocks.Delete(p.SID)
 			}
+			s.recordAudit(r, p.User, "AdminLogout", "", "", http.StatusOK, 0, "")
 		}
 	}
-	clearCookie(w, sessionCookieName)
-	s.recordAudit(r, user, "AdminLogout", "", "", http.StatusOK, 0, "")
+	s.clearCookie(w, r, sessionCookieName)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -474,6 +587,9 @@ func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, u *store.Admin
 }
 
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
+	if !s.allowAuthRequest(w, r) {
+		return
+	}
 	var req struct {
 		CurrentPassword string  `json:"current_password"`
 		NewUsername     string  `json:"new_username"`
@@ -534,21 +650,12 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, u *
 
 	authVia := "password"
 	sid := ""
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		if p, ok := s.verifyToken(c.Value); ok && p.AuthVia == "passport" {
-			authVia = "passport"
-			sid = p.SID
-		}
+	if p := sessionPayloadFromContext(r); p != nil && p.AuthVia == "passport" {
+		authVia = "passport"
+		sid = p.SID
 	}
 	tok := s.signSessionToken(u, sid, authVia)
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(sessionTTL.Seconds()),
-	})
+	s.setSessionCookie(w, r, tok)
 	detail := u.Username
 	if oldUsername != u.Username {
 		detail = oldUsername + " -> " + u.Username
@@ -571,6 +678,9 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, u *
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
+	if !s.allowAuthRequest(w, r) {
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
@@ -598,8 +708,16 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, u 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	authVia := "password"
+	sid := ""
+	if p := sessionPayloadFromContext(r); p != nil && p.AuthVia == "passport" {
+		authVia = "passport"
+		sid = p.SID
+	}
+	tok := s.signSessionToken(u, sid, authVia)
+	s.setSessionCookie(w, r, tok)
 	s.recordAudit(r, u.Username, "AdminChangePassword", "", u.Username, http.StatusOK, 0, "")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": tok})
 }
 
 // --- Overview & Providers ---
@@ -988,6 +1106,8 @@ func (s *Server) handleUpdateMount(w http.ResponseWriter, r *http.Request, u *st
 		writeErr(w, status, err.Error())
 		return
 	}
+	s.invalidateExplorerCache(existing.Bucket)
+	s.invalidateExplorerCache(m.Bucket)
 	s.recordAudit(r, u.Username, "UpdateMount", m.Bucket, m.SubPath, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, m)
 }
@@ -1013,6 +1133,7 @@ func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request, u *st
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateExplorerCache(bucket)
 	s.recordAudit(r, u.Username, "DeleteMount", bucket, "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1233,21 +1354,131 @@ func GenerateAKSK() (accessKey, secretKey string) {
 
 // --- Online Explorer ---
 
+func (s *Server) invalidateExplorerCache(bucket string) {
+	prefix := strings.ToLower(strings.TrimSpace(bucket)) + "|"
+	s.explorerCacheMu.Lock()
+	for k := range s.explorerCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.explorerCache, k)
+		}
+	}
+	s.explorerCacheMu.Unlock()
+}
+
+func (s *Server) getCachedExplorerEntries(cacheKey string) ([]*backend.EntryMeta, bool) {
+	now := time.Now()
+	s.explorerCacheMu.Lock()
+	defer s.explorerCacheMu.Unlock()
+	ent, ok := s.explorerCache[cacheKey]
+	if !ok {
+		return nil, false
+	}
+	if now.After(ent.expiresAt) {
+		delete(s.explorerCache, cacheKey)
+		return nil, false
+	}
+	return ent.entries, true
+}
+
+func (s *Server) setCachedExplorerEntries(cacheKey string, entries []*backend.EntryMeta) {
+	now := time.Now()
+	s.explorerCacheMu.Lock()
+	defer s.explorerCacheMu.Unlock()
+	for k, v := range s.explorerCache {
+		if now.After(v.expiresAt) {
+			delete(s.explorerCache, k)
+		}
+	}
+	if len(s.explorerCache) >= explorerCacheMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, v := range s.explorerCache {
+			if first || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+				first = false
+			}
+		}
+		if !first {
+			delete(s.explorerCache, oldestKey)
+		}
+	}
+	s.explorerCache[cacheKey] = explorerCacheEntry{
+		entries:   entries,
+		expiresAt: now.Add(explorerCacheTTL),
+	}
+}
+
 func (s *Server) handleExplorerList(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	bucket := r.PathValue("bucket")
 	if _, ok := s.ensureBucketAccess(w, r, u, bucket); !ok {
 		return
 	}
-	rel := r.URL.Query().Get("path")
-	entries, err := s.router.List(r.Context(), nil, bucket, rel)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+	q := r.URL.Query()
+	normPath := backend.NormalizeRelPath(q.Get("path"))
+	page := 1
+	if p, err := strconv.Atoi(q.Get("page")); err == nil && p >= 1 {
+		page = p
 	}
+	pageSize := 50
+	if ps, err := strconv.Atoi(q.Get("page_size")); err == nil && ps >= 1 {
+		pageSize = ps
+	}
+	if pageSize > 500 {
+		pageSize = 500
+	}
+	search := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	refresh := q.Get("refresh") == "1" || strings.EqualFold(q.Get("refresh"), "true")
+
+	cacheKey := strings.ToLower(strings.TrimSpace(bucket)) + "|" + normPath
+	var entries []*backend.EntryMeta
+	var ok bool
+	if !refresh {
+		entries, ok = s.getCachedExplorerEntries(cacheKey)
+	}
+	if !ok {
+		var err error
+		entries, err = s.router.List(r.Context(), nil, bucket, normPath)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if entries == nil {
+			entries = []*backend.EntryMeta{}
+		}
+		s.setCachedExplorerEntries(cacheKey, entries)
+	}
+
+	filtered := entries
+	if search != "" {
+		filtered = make([]*backend.EntryMeta, 0)
+		for _, e := range entries {
+			if strings.Contains(strings.ToLower(e.Name), search) {
+				filtered = append(filtered, e)
+			}
+		}
+	}
+	total := len(filtered)
+	start := (page - 1) * pageSize
+	var pageEntries []*backend.EntryMeta
+	if start >= total {
+		pageEntries = []*backend.EntryMeta{}
+	} else {
+		end := start + pageSize
+		if end > total {
+			end = total
+		}
+		pageEntries = filtered[start:end]
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bucket":  bucket,
-		"path":    backend.NormalizeRelPath(rel),
-		"entries": entries,
+		"bucket":    bucket,
+		"path":      normPath,
+		"entries":   pageEntries,
+		"total":     total,
+		"page":      page,
+		"page_size": pageSize,
 	})
 }
 
@@ -1268,6 +1499,7 @@ func (s *Server) handleExplorerMkdir(w http.ResponseWriter, r *http.Request, u *
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.invalidateExplorerCache(bucket)
 	s.recordAudit(r, u.Username, "ExplorerMkdir", bucket, req.Path, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1281,6 +1513,11 @@ func (s *Server) handleExplorerUpload(w http.ResponseWriter, r *http.Request, u 
 		writeErr(w, http.StatusBadRequest, "解析上传表单失败: "+err.Error())
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	dirPath := backend.NormalizeRelPath(r.FormValue("path"))
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
@@ -1300,6 +1537,7 @@ func (s *Server) handleExplorerUpload(w http.ResponseWriter, r *http.Request, u 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateExplorerCache(bucket)
 	s.recordAudit(r, u.Username, "ExplorerUpload", bucket, key, http.StatusOK, hdr.Size, "")
 	writeJSON(w, http.StatusOK, map[string]any{"meta": meta, "etag": etag})
 }
@@ -1317,9 +1555,10 @@ func (s *Server) handleExplorerDownload(w http.ResponseWriter, r *http.Request, 
 	}
 	defer rc.Close()
 
+	safeASCII := strings.NewReplacer(`"`, `_`, `\`, `_`, "\r", "", "\n", "").Replace(meta.Name)
 	filename := url.PathEscape(meta.Name)
 	w.Header().Set("Content-Type", meta.ContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, meta.Name, filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, safeASCII, filename))
 	if length >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	}
@@ -1338,6 +1577,7 @@ func (s *Server) handleExplorerDelete(w http.ResponseWriter, r *http.Request, u 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.invalidateExplorerCache(bucket)
 	s.recordAudit(r, u.Username, "ExplorerDelete", bucket, rel, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -54,6 +55,10 @@ type Config struct {
 	PassportAppSecret   string
 	PassportCallbackURL string
 
+	// Security settings
+	MasterKey      string
+	TrustedProxies []string
+
 	// S3 protocol settings (runtime overrides stored in database settings table take precedence once saved)
 	S3Region      string
 	S3BaseDomains []string
@@ -74,6 +79,7 @@ type tomlConfig struct {
 	Database tomlDatabaseConfig `toml:"database"`
 	Redis    tomlRedisConfig    `toml:"redis"`
 	Passport tomlPassportConfig `toml:"passport"`
+	Security tomlSecurityConfig `toml:"security"`
 	S3       tomlS3Config       `toml:"s3"`
 	Storage  tomlStorageConfig  `toml:"storage"`
 }
@@ -115,6 +121,11 @@ type tomlPassportConfig struct {
 	CallbackURL *string `toml:"callback_url"`
 }
 
+type tomlSecurityConfig struct {
+	MasterKey      *string  `toml:"master_key"`
+	TrustedProxies []string `toml:"trusted_proxies"`
+}
+
 type tomlS3Config struct {
 	Region             *string  `toml:"region"`
 	BaseDomains        []string `toml:"base_domains"`
@@ -150,6 +161,7 @@ func DefaultConfig() *Config {
 		RedisPrefix:        "kumafs:",
 		PassportEnabled:    false,
 		PassportBaseURL:    "https://passport.miaomc.cn/api/v1",
+		TrustedProxies:     []string{"127.0.0.1/8", "::1/128"},
 		S3Region:           "us-east-1",
 		S3BaseDomains:      []string{"s3.localhost"},
 		CORSOrigins:        []string{"*"},
@@ -291,6 +303,13 @@ func applyTOMLFile(cfg *Config, path string) error {
 		cfg.PassportCallbackURL = strings.TrimSpace(*tc.Passport.CallbackURL)
 	}
 
+	if tc.Security.MasterKey != nil {
+		cfg.MasterKey = strings.TrimSpace(*tc.Security.MasterKey)
+	}
+	if tc.Security.TrustedProxies != nil {
+		cfg.TrustedProxies = CleanList(tc.Security.TrustedProxies)
+	}
+
 	if tc.S3.Region != nil {
 		cfg.S3Region = strings.TrimSpace(*tc.S3.Region)
 	}
@@ -418,6 +437,13 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.PassportCallbackURL = v
 	}
 
+	if v, ok := os.LookupEnv("KUMAFS_MASTER_KEY"); ok && strings.TrimSpace(v) != "" {
+		cfg.MasterKey = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("TRUSTED_PROXIES"); ok {
+		cfg.TrustedProxies = CleanList(strings.Split(v, ","))
+	}
+
 	if v := strings.TrimSpace(os.Getenv("S3_REGION")); v != "" {
 		cfg.S3Region = v
 	}
@@ -505,6 +531,15 @@ func (c *Config) Normalize() error {
 		c.PassportBaseURL = "https://passport.miaomc.cn/api/v1"
 	} else {
 		c.PassportBaseURL = strings.TrimRight(strings.TrimSpace(c.PassportBaseURL), "/")
+	}
+	for _, tp := range c.TrustedProxies {
+		if strings.Contains(tp, "/") {
+			if _, _, err := net.ParseCIDR(tp); err != nil {
+				return fmt.Errorf("invalid security.trusted_proxies CIDR %q: %w", tp, err)
+			}
+		} else if net.ParseIP(tp) == nil {
+			return fmt.Errorf("invalid security.trusted_proxies IP %q", tp)
+		}
 	}
 	if c.S3Region == "" {
 		c.S3Region = "us-east-1"

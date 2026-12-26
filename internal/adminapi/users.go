@@ -39,6 +39,9 @@ func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthRequest(w, r) {
+		return
+	}
 	var req struct {
 		Username    string `json:"username"`
 		DisplayName string `json:"display_name"`
@@ -84,14 +87,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := s.signToken(u)
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(sessionTTL.Seconds()),
-	})
+	s.setSessionCookie(w, r, tok)
 	action := "UserRegister"
 	if isFirst {
 		action = "InitAdminRegister"
@@ -317,11 +313,15 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, a
 
 	if err := s.store.UpdateUser(r.Context(), target); err != nil {
 		status := http.StatusInternalServerError
+		msg := err.Error()
 		if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
+		} else if errors.Is(err, store.ErrLastAdmin) {
+			status = http.StatusBadRequest
+			msg = "不能禁用或降级系统最后一个活跃管理员账号"
 		}
-		s.recordAudit(r, actor.Username, "AdminUpdateUser", nextRole, nextUsername, status, 0, err.Error())
-		writeErr(w, status, err.Error())
+		s.recordAudit(r, actor.Username, "AdminUpdateUser", nextRole, nextUsername, status, 0, msg)
+		writeErr(w, status, msg)
 		return
 	}
 	s.recordAudit(r, actor.Username, "AdminUpdateUser", nextRole, nextUsername, http.StatusOK, 0, "")
@@ -368,6 +368,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, a
 	if cascade {
 		chIDs, err := s.store.DeleteUserCascade(r.Context(), target.ID)
 		if err != nil {
+			if errors.Is(err, store.ErrLastAdmin) {
+				writeErr(w, http.StatusBadRequest, "不能删除系统最后一个活跃管理员账号")
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -376,6 +380,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, a
 		}
 	} else {
 		if err := s.store.DeleteUser(r.Context(), target.ID); err != nil {
+			if errors.Is(err, store.ErrLastAdmin) {
+				writeErr(w, http.StatusBadRequest, "不能删除系统最后一个活跃管理员账号")
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}

@@ -115,6 +115,9 @@ func (s *Store) migrateMultiAccount() error {
 	if err := s.ensureColumn("admin_users", "passport_subject_name", "TEXT NOT NULL DEFAULT ''", "VARCHAR(191) NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("admin_users", "token_version", "INTEGER NOT NULL DEFAULT 1", "INT NOT NULL DEFAULT 1"); err != nil {
+		return err
+	}
 
 	// Backfill legacy admin_users rows so existing admin accounts become enabled super-admins with stable UUIDs.
 	rows, err := s.db.Query(`SELECT username, updated_at, created_at FROM admin_users WHERE id = ''`)
@@ -194,7 +197,7 @@ func scanAdminUser(row rowScanner) (*AdminUser, error) {
 	var created, updated int64
 	if err := row.Scan(
 		&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &enabled,
-		&u.PassportSubjectID, &u.PassportSubjectType, &u.PassportSubjectName,
+		&u.PassportSubjectID, &u.PassportSubjectType, &u.PassportSubjectName, &u.TokenVersion,
 		&created, &updated,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -204,6 +207,9 @@ func scanAdminUser(row rowScanner) (*AdminUser, error) {
 	}
 	if u.Role == "" {
 		u.Role = "user"
+	}
+	if u.TokenVersion < 1 {
+		u.TokenVersion = 1
 	}
 	u.HasPassword = u.PasswordHash != ""
 	u.Enabled = enabled != 0
@@ -231,7 +237,7 @@ func (s *Store) GetPrimaryAdminID(ctx context.Context) (string, error) {
 func (s *Store) GetUserByID(ctx context.Context, id string) (*AdminUser, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, username, display_name, password_hash, role, enabled,
-		       passport_subject_id, passport_subject_type, passport_subject_name,
+		       passport_subject_id, passport_subject_type, passport_subject_name, token_version,
 		       created_at, updated_at
 		FROM admin_users WHERE id = ?`, id)
 	return scanAdminUser(row)
@@ -244,7 +250,7 @@ func (s *Store) GetUserByPassportSubjectID(ctx context.Context, subjectID string
 	}
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, username, display_name, password_hash, role, enabled,
-		       passport_subject_id, passport_subject_type, passport_subject_name,
+		       passport_subject_id, passport_subject_type, passport_subject_name, token_version,
 		       created_at, updated_at
 		FROM admin_users WHERE passport_subject_id = ?`, subjectID)
 	return scanAdminUser(row)
@@ -253,7 +259,7 @@ func (s *Store) GetUserByPassportSubjectID(ctx context.Context, subjectID string
 func (s *Store) ListUsers(ctx context.Context) ([]*AdminUser, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, username, display_name, password_hash, role, enabled,
-		       passport_subject_id, passport_subject_type, passport_subject_name,
+		       passport_subject_id, passport_subject_type, passport_subject_name, token_version,
 		       created_at, updated_at
 		FROM admin_users ORDER BY created_at ASC, username ASC`)
 	if err != nil {
@@ -284,14 +290,17 @@ func (s *Store) CreateUser(ctx context.Context, u *AdminUser) error {
 	if u.Role != "admin" {
 		u.Role = "user"
 	}
+	if u.TokenVersion < 1 {
+		u.TokenVersion = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO admin_users (
 			id, username, display_name, password_hash, role, enabled,
-			passport_subject_id, passport_subject_type, passport_subject_name,
+			passport_subject_id, passport_subject_type, passport_subject_name, token_version,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.ID, u.Username, u.DisplayName, u.PasswordHash, u.Role, boolToInt(u.Enabled),
-		u.PassportSubjectID, u.PassportSubjectType, u.PassportSubjectName,
+		u.PassportSubjectID, u.PassportSubjectType, u.PassportSubjectName, u.TokenVersion,
 		now, now)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: username %q already exists", ErrConflict, u.Username)
@@ -304,108 +313,193 @@ func (s *Store) CreateUser(ctx context.Context, u *AdminUser) error {
 	return err
 }
 
+func (s *Store) withMySQLNamedLock(ctx context.Context, lockName string, fn func() error) error {
+	if s.driver != "mysql" {
+		return fn()
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	var got sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 10)", lockName).Scan(&got); err != nil {
+		return err
+	}
+	if !got.Valid || got.Int64 != 1 {
+		return errors.New("timed out acquiring database lock")
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(relCtx, "SELECT RELEASE_LOCK(?)", lockName)
+	}()
+	return fn()
+}
+
 // CreateUserAutoRole atomically creates a user under first-user-is-admin semantics:
 // - When 0 accounts exist, allowRegistration is ignored and the first account becomes an enabled admin,
 //   automatically claiming any unowned bootstrapped resources.
 // - Once >= 1 account exists, registration must be enabled; new accounts receive role="user".
 func (s *Store) CreateUserAutoRole(ctx context.Context, u *AdminUser, allowRegistration bool) (isFirst bool, err error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users`).Scan(&count); err != nil {
-		return false, err
-	}
-	if count == 0 {
-		isFirst = true
-		u.Role = "admin"
-		u.Enabled = true
-	} else {
-		if !allowRegistration {
-			return false, ErrRegistrationClosed
+	err = s.withMySQLNamedLock(ctx, "kumafs_user_mutex", func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
 		}
-		u.Role = "user"
-		u.Enabled = true
-	}
+		defer func() { _ = tx.Rollback() }()
 
-	u.PassportSubjectID = strings.TrimSpace(u.PassportSubjectID)
-	if u.PassportSubjectID != "" {
-		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE passport_subject_id = ?`, u.PassportSubjectID).Scan(&exists); err != nil {
-			return false, err
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users`).Scan(&count); err != nil {
+			return err
 		}
-		if exists > 0 {
-			return false, fmt.Errorf("%w: passport account is already bound", ErrConflict)
+		if count == 0 {
+			isFirst = true
+			u.Role = "admin"
+			u.Enabled = true
+		} else {
+			if !allowRegistration {
+				return ErrRegistrationClosed
+			}
+			u.Role = "user"
+			u.Enabled = true
 		}
-	}
 
-	now := time.Now().Unix()
-	if u.ID == "" {
-		u.ID = uuid.NewString()
-	}
-	u.Username = strings.TrimSpace(u.Username)
-	u.DisplayName = strings.TrimSpace(u.DisplayName)
-	u.PassportSubjectType = strings.TrimSpace(u.PassportSubjectType)
-	u.PassportSubjectName = strings.TrimSpace(u.PassportSubjectName)
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO admin_users (
-			id, username, display_name, password_hash, role, enabled,
-			passport_subject_id, passport_subject_type, passport_subject_name,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.ID, u.Username, u.DisplayName, u.PasswordHash, u.Role, boolToInt(u.Enabled),
-		u.PassportSubjectID, u.PassportSubjectType, u.PassportSubjectName,
-		now, now); err != nil {
-		if isUniqueErr(err) {
-			return false, fmt.Errorf("%w: username %q already exists", ErrConflict, u.Username)
-		}
-		return false, err
-	}
-
-	if isFirst {
-		for _, tbl := range []string{"channels", "mounts", "credentials"} {
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET owner_id = ? WHERE owner_id = ''`, tbl), u.ID); err != nil {
-				return false, fmt.Errorf("claim bootstrapped %s: %w", tbl, err)
+		u.PassportSubjectID = strings.TrimSpace(u.PassportSubjectID)
+		if u.PassportSubjectID != "" {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE passport_subject_id = ?`, u.PassportSubjectID).Scan(&exists); err != nil {
+				return err
+			}
+			if exists > 0 {
+				return fmt.Errorf("%w: passport account is already bound", ErrConflict)
 			}
 		}
-	}
 
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	u.HasPassword = u.PasswordHash != ""
-	u.CreatedAt = time.Unix(now, 0).UTC()
-	u.UpdatedAt = u.CreatedAt
-	return isFirst, nil
+		now := time.Now().Unix()
+		if u.ID == "" {
+			u.ID = uuid.NewString()
+		}
+		u.Username = strings.TrimSpace(u.Username)
+		u.DisplayName = strings.TrimSpace(u.DisplayName)
+		u.PassportSubjectType = strings.TrimSpace(u.PassportSubjectType)
+		u.PassportSubjectName = strings.TrimSpace(u.PassportSubjectName)
+
+		u.TokenVersion = 1
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO admin_users (
+				id, username, display_name, password_hash, role, enabled,
+				passport_subject_id, passport_subject_type, passport_subject_name, token_version,
+				created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			u.ID, u.Username, u.DisplayName, u.PasswordHash, u.Role, boolToInt(u.Enabled),
+			u.PassportSubjectID, u.PassportSubjectType, u.PassportSubjectName, u.TokenVersion,
+			now, now); err != nil {
+			if isUniqueErr(err) {
+				return fmt.Errorf("%w: username %q already exists", ErrConflict, u.Username)
+			}
+			return err
+		}
+
+		if isFirst {
+			for _, tbl := range []string{"channels", "mounts", "credentials"} {
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET owner_id = ? WHERE owner_id = ''`, tbl), u.ID); err != nil {
+					return fmt.Errorf("claim bootstrapped %s: %w", tbl, err)
+				}
+			}
+		}
+
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		u.HasPassword = u.PasswordHash != ""
+		u.CreatedAt = time.Unix(now, 0).UTC()
+		u.UpdatedAt = u.CreatedAt
+		return nil
+	})
+	return isFirst, err
 }
 
 func (s *Store) UpdateUser(ctx context.Context, u *AdminUser) error {
-	now := time.Now().Unix()
-	u.Username = strings.TrimSpace(u.Username)
-	u.DisplayName = strings.TrimSpace(u.DisplayName)
-	if u.Role != "admin" {
-		u.Role = "user"
-	}
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE admin_users
-		SET username = ?, display_name = ?, password_hash = ?, role = ?, enabled = ?, updated_at = ?
-		WHERE id = ?`,
-		u.Username, u.DisplayName, u.PasswordHash, u.Role, boolToInt(u.Enabled), now, u.ID)
-	if isUniqueErr(err) {
-		return fmt.Errorf("%w: username %q already exists", ErrConflict, u.Username)
-	}
+	return s.withMySQLNamedLock(ctx, "kumafs_user_mutex", func() error {
+		now := time.Now().Unix()
+		u.Username = strings.TrimSpace(u.Username)
+		u.DisplayName = strings.TrimSpace(u.DisplayName)
+		if u.Role != "admin" {
+			u.Role = "user"
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		var curUsername, curHash, curRole string
+		var curEnabled, curTV int
+		err = tx.QueryRowContext(ctx, `SELECT username, password_hash, role, enabled, token_version FROM admin_users WHERE id = ?`, u.ID).
+			Scan(&curUsername, &curHash, &curRole, &curEnabled, &curTV)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		wasEnabledAdmin := curRole == "admin" && curEnabled != 0
+		staysEnabledAdmin := u.Role == "admin" && u.Enabled
+		if wasEnabledAdmin && !staysEnabledAdmin {
+			var cnt int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE role = 'admin' AND enabled = 1`).Scan(&cnt); err != nil {
+				return err
+			}
+			if cnt <= 1 {
+				return ErrLastAdmin
+			}
+		}
+		if curTV < 1 {
+			curTV = 1
+		}
+		nextTV := curTV
+		// Revoke existing sessions whenever credentials, privilege, status, or username change.
+		if curHash != u.PasswordHash || curRole != u.Role || (curEnabled != 0) != u.Enabled || curUsername != u.Username {
+			nextTV = curTV + 1
+		}
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE admin_users
+			SET username = ?, display_name = ?, password_hash = ?, role = ?, enabled = ?, token_version = ?, updated_at = ?
+			WHERE id = ?`,
+			u.Username, u.DisplayName, u.PasswordHash, u.Role, boolToInt(u.Enabled), nextTV, now, u.ID)
+		if isUniqueErr(err) {
+			return fmt.Errorf("%w: username %q already exists", ErrConflict, u.Username)
+		}
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		u.TokenVersion = nextTV
+		u.HasPassword = u.PasswordHash != ""
+		u.UpdatedAt = time.Unix(now, 0).UTC()
+		return nil
+	})
+}
+
+// BumpUserTokenVersion increments token_version to revoke all previously issued session tokens for userID.
+func (s *Store) BumpUserTokenVersion(ctx context.Context, userID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE admin_users SET token_version = token_version + 1, updated_at = ? WHERE id = ?`,
+		time.Now().Unix(), userID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	u.HasPassword = u.PasswordHash != ""
-	u.UpdatedAt = time.Unix(now, 0).UTC()
 	return nil
 }
 
@@ -414,32 +508,34 @@ func (s *Store) BindUserPassport(ctx context.Context, userID, subjectID, subject
 	if subjectID == "" {
 		return errors.New("passport subject_id is required")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return s.withMySQLNamedLock(ctx, "kumafs_user_mutex", func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
 
-	var ownerID string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM admin_users WHERE passport_subject_id = ?`, subjectID).Scan(&ownerID)
-	if err == nil && ownerID != userID {
-		return fmt.Errorf("%w: 该 MIAOMC Passport 账号已绑定其他本地账号", ErrConflict)
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	res, err := tx.ExecContext(ctx, `
-		UPDATE admin_users
-		SET passport_subject_id = ?, passport_subject_type = ?, passport_subject_name = ?, updated_at = ?
-		WHERE id = ?`,
-		subjectID, strings.TrimSpace(subjectType), strings.TrimSpace(subjectName), time.Now().Unix(), userID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return tx.Commit()
+		var ownerID string
+		err = tx.QueryRowContext(ctx, `SELECT id FROM admin_users WHERE passport_subject_id = ?`, subjectID).Scan(&ownerID)
+		if err == nil && ownerID != userID {
+			return fmt.Errorf("%w: 该 MIAOMC Passport 账号已绑定其他本地账号", ErrConflict)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE admin_users
+			SET passport_subject_id = ?, passport_subject_type = ?, passport_subject_name = ?, updated_at = ?
+			WHERE id = ?`,
+			subjectID, strings.TrimSpace(subjectType), strings.TrimSpace(subjectName), time.Now().Unix(), userID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return tx.Commit()
+	})
 }
 
 func (s *Store) UnbindUserPassport(ctx context.Context, userID string) error {
@@ -464,81 +560,136 @@ func (s *Store) UpdateUserPassportName(ctx context.Context, userID, subjectName 
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM passport_sessions WHERE user_id = ?`, id)
-	res, err := s.db.ExecContext(ctx, `DELETE FROM admin_users WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.withMySQLNamedLock(ctx, "kumafs_user_mutex", func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		var role string
+		var enabled int
+		if err := tx.QueryRowContext(ctx, `SELECT role, enabled FROM admin_users WHERE id = ?`, id).Scan(&role, &enabled); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if role == "admin" && enabled != 0 {
+			var cnt int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE role = 'admin' AND enabled = 1`).Scan(&cnt); err != nil {
+				return err
+			}
+			if cnt <= 1 {
+				return ErrLastAdmin
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM passport_sessions WHERE user_id = ?`, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM admin_users WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return tx.Commit()
+	})
 }
 
 // DeleteUserCascade removes a user and all channels, mounts, bucket CORS rules, passport sessions, and credentials they own.
 // It returns the deleted channel IDs so callers can invalidate backend caches.
 func (s *Store) DeleteUserCascade(ctx context.Context, id string) ([]string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	chRows, err := tx.QueryContext(ctx, `SELECT id FROM channels WHERE owner_id = ?`, id)
-	if err != nil {
-		return nil, err
-	}
 	var channelIDs []string
-	for chRows.Next() {
-		var cid string
-		if err := chRows.Scan(&cid); err != nil {
+	err := s.withMySQLNamedLock(ctx, "kumafs_user_mutex", func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		var role string
+		var enabled int
+		if err := tx.QueryRowContext(ctx, `SELECT role, enabled FROM admin_users WHERE id = ?`, id).Scan(&role, &enabled); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if role == "admin" && enabled != 0 {
+			var cnt int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE role = 'admin' AND enabled = 1`).Scan(&cnt); err != nil {
+				return err
+			}
+			if cnt <= 1 {
+				return ErrLastAdmin
+			}
+		}
+
+		chRows, err := tx.QueryContext(ctx, `SELECT id FROM channels WHERE owner_id = ?`, id)
+		if err != nil {
+			return err
+		}
+		for chRows.Next() {
+			var cid string
+			if err := chRows.Scan(&cid); err != nil {
+				_ = chRows.Close()
+				return err
+			}
+			channelIDs = append(channelIDs, cid)
+		}
+		if err := chRows.Err(); err != nil {
 			_ = chRows.Close()
-			return nil, err
+			return err
 		}
-		channelIDs = append(channelIDs, cid)
-	}
-	_ = chRows.Close()
+		_ = chRows.Close()
 
-	mRows, err := tx.QueryContext(ctx, `SELECT bucket FROM mounts WHERE owner_id = ?`, id)
-	if err != nil {
-		return nil, err
-	}
-	var buckets []string
-	for mRows.Next() {
-		var b string
-		if err := mRows.Scan(&b); err != nil {
+		mRows, err := tx.QueryContext(ctx, `SELECT bucket FROM mounts WHERE owner_id = ?`, id)
+		if err != nil {
+			return err
+		}
+		var buckets []string
+		for mRows.Next() {
+			var b string
+			if err := mRows.Scan(&b); err != nil {
+				_ = mRows.Close()
+				return err
+			}
+			buckets = append(buckets, b)
+		}
+		if err := mRows.Err(); err != nil {
 			_ = mRows.Close()
-			return nil, err
+			return err
 		}
-		buckets = append(buckets, b)
-	}
-	_ = mRows.Close()
+		_ = mRows.Close()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM passport_sessions WHERE user_id = ?`, id); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM credentials WHERE owner_id = ?`, id); err != nil {
-		return nil, err
-	}
-	for _, b := range buckets {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM bucket_cors WHERE LOWER(bucket) = LOWER(?)`, b); err != nil {
-			return nil, err
+		if _, err := tx.ExecContext(ctx, `DELETE FROM passport_sessions WHERE user_id = ?`, id); err != nil {
+			return err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM mounts WHERE owner_id = ?`, id); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE owner_id = ?`, id); err != nil {
-		return nil, err
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM admin_users WHERE id = ?`, id)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM credentials WHERE owner_id = ?`, id); err != nil {
+			return err
+		}
+		for _, b := range buckets {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM bucket_cors WHERE LOWER(bucket) = LOWER(?)`, b); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM mounts WHERE owner_id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE owner_id = ?`, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM admin_users WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return tx.Commit()
+	})
 	if err != nil {
-		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrNotFound
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return channelIDs, nil
@@ -596,6 +747,10 @@ func (s *Store) SavePassportSession(ctx context.Context, ps *PassportSession) er
 	if expiresAt <= 0 {
 		expiresAt = now + 7*24*3600
 	}
+	storedToken, err := s.encryptString(ps.IntrospectToken)
+	if err != nil {
+		return err
+	}
 	if s.driver == "mysql" {
 		_, err := s.db.ExecContext(ctx, `
 			INSERT INTO passport_sessions (session_id, user_id, subject_id, introspect_token, verified_at, expires_at, updated_at)
@@ -603,16 +758,16 @@ func (s *Store) SavePassportSession(ctx context.Context, ps *PassportSession) er
 			ON DUPLICATE KEY UPDATE
 				user_id = VALUES(user_id), subject_id = VALUES(subject_id), introspect_token = VALUES(introspect_token),
 				verified_at = VALUES(verified_at), expires_at = VALUES(expires_at), updated_at = VALUES(updated_at)`,
-			ps.SessionID, ps.UserID, ps.SubjectID, ps.IntrospectToken, verifiedAt, expiresAt, now)
+			ps.SessionID, ps.UserID, ps.SubjectID, storedToken, verifiedAt, expiresAt, now)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO passport_sessions (session_id, user_id, subject_id, introspect_token, verified_at, expires_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			user_id = excluded.user_id, subject_id = excluded.subject_id, introspect_token = excluded.introspect_token,
 			verified_at = excluded.verified_at, expires_at = excluded.expires_at, updated_at = excluded.updated_at`,
-		ps.SessionID, ps.UserID, ps.SubjectID, ps.IntrospectToken, verifiedAt, expiresAt, now)
+		ps.SessionID, ps.UserID, ps.SubjectID, storedToken, verifiedAt, expiresAt, now)
 	return err
 }
 
@@ -628,6 +783,13 @@ func (s *Store) GetPassportSession(ctx context.Context, sessionID string) (*Pass
 	}
 	if err != nil {
 		return nil, err
+	}
+	if ps.IntrospectToken != "" {
+		plain, err := s.decryptString(ps.IntrospectToken)
+		if err != nil {
+			return nil, err
+		}
+		ps.IntrospectToken = plain
 	}
 	ps.VerifiedAt = time.Unix(verified, 0).UTC()
 	ps.ExpiresAt = time.Unix(expires, 0).UTC()
@@ -645,10 +807,14 @@ func (s *Store) UpdatePassportSessionToken(ctx context.Context, sessionID, token
 	if e <= 0 {
 		e = now + 7*24*3600
 	}
-	_, err := s.db.ExecContext(ctx, `
+	storedToken, err := s.encryptString(token)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
 		UPDATE passport_sessions
 		SET introspect_token = ?, verified_at = ?, expires_at = ?, updated_at = ?
-		WHERE session_id = ?`, token, v, e, now, sessionID)
+		WHERE session_id = ?`, storedToken, v, e, now, sessionID)
 	return err
 }
 
@@ -679,4 +845,35 @@ func (s *Store) DeletePassportSession(ctx context.Context, sessionID string) err
 func (s *Store) DeletePassportSessionsByUser(ctx context.Context, userID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM passport_sessions WHERE user_id = ?`, userID)
 	return err
+}
+
+// DeleteExpiredPassportSessions removes expired session rows and returns their IDs for lock-map cleanup.
+func (s *Store) DeleteExpiredPassportSessions(ctx context.Context, now time.Time) ([]string, error) {
+	cutoff := now.Unix()
+	rows, err := s.db.QueryContext(ctx, `SELECT session_id FROM passport_sessions WHERE expires_at <= ?`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, sid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM passport_sessions WHERE expires_at <= ?`, cutoff); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
