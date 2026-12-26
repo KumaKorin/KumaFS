@@ -26,7 +26,7 @@ import (
 	"kumafs/internal/webdavapi"
 )
 
-var Version = "0.1.0"
+var Version = "0.1.0-beta"
 
 func main() {
 	cmd, configPath, err := parseCLIArgs(os.Args[1:])

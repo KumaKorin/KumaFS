@@ -4,23 +4,30 @@ services:
     container_name: kumafs
     restart: unless-stopped
     ports:
-      - "9090:9090" # WebAdmin (Material Design 3)
+      - "9090:9090" # WebAdmin (Material 3 Expressive)
       - "9000:9000" # S3 Gateway (Virtual-Hosted + Path-Style)
       - "9001:9001" # WebDAV
       - "2022:2022" # SFTP / SSH
     environment:
       - DATA_DIR=/data
-      - ADMIN_USER=admin
-      - ADMIN_PASSWORD=change-me-strong-password
+      # 首次启动无账号时默认开放注册，首个注册账号自动成为管理员（亦可通过 reset-admin 应急重置）
+      # - ADMIN_USER=admin
+      # - ADMIN_PASSWORD=change-me-strong-password
       - S3_BASE_DOMAINS=s3.example.com
       - TEMP_SOFT_LIMIT=16GiB
       - TEMP_HARD_LIMIT=18GiB
       # 可选：切换 MySQL 主数据库
       # - DB_DRIVER=mysql
       # - DB_DSN=kumafs:secret@tcp(mysql:3306)/kumafs?parseTime=true&charset=utf8mb4
-      # 可选：启用 Redis 存储分片元数据（仅元数据，文件本体仍在临时盘）
+      # 可选：启用 Redis 存储分片元数据（仅元数据，文件本体仍在本地临时盘）
       # - REDIS_ENABLED=true
       # - REDIS_ADDR=redis:6379
+      # 可选：MIAOMC Passport 单点登录（也可在管理后台热配置）
+      # - PASSPORT_ENABLED=true
+      # - PASSPORT_BASE_URL=https://passport.miaomc.cn/api/v1
+      # - PASSPORT_APP_ID=
+      # - PASSPORT_APP_SECRET=
+      # - PASSPORT_CALLBACK_URL=https://kumafs.example.com/api/v1/auth/passport/callback
     volumes:
       - ./data:/data
       # 可选：挂载自定义 config.toml
