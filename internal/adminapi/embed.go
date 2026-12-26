@@ -28,6 +28,9 @@ func spaHandler() http.Handler {
 			info, serr := f.Stat()
 			_ = f.Close()
 			if serr == nil && !info.IsDir() {
+				if strings.HasPrefix(clean, "assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
 				fileServer.ServeHTTP(w, r)
 				return
 			}
@@ -43,6 +46,8 @@ func serveIndex(w http.ResponseWriter, _ *http.Request, sub fs.FS) {
 		http.Error(w, "WebAdmin UI not built", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)

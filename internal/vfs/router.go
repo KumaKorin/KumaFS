@@ -146,6 +146,27 @@ func (r *Router) List(ctx context.Context, p *Principal, bucket, dirPath string)
 	return filtered, nil
 }
 
+// ListPage uses native backend single-page cursor pagination when supported (e.g. Google Drive OAuth2).
+// Returns backend.ErrNativePaginationUnsupported when callers should fall back to List.
+func (r *Router) ListPage(ctx context.Context, p *Principal, bucket, dirPath string, page, pageSize int, cursor, search string) (*backend.PageResult, error) {
+	rm, err := r.Resolve(ctx, p, bucket, dirPath, false)
+	if err != nil {
+		return nil, err
+	}
+	res, err := r.backend.ListPage(ctx, rm.Channel, rm.Mount.SubPath, rm.Fs, rm.Key, page, pageSize, cursor, search)
+	if err != nil || res == nil || p == nil {
+		return res, err
+	}
+	filtered := make([]*backend.EntryMeta, 0, len(res.Entries))
+	for _, e := range res.Entries {
+		if p.CanAccess(bucket, e.Key, false) {
+			filtered = append(filtered, e)
+		}
+	}
+	res.Entries = filtered
+	return res, nil
+}
+
 func (r *Router) ListRecursive(ctx context.Context, p *Principal, bucket, prefix, delimiter string) ([]*backend.EntryMeta, []string, error) {
 	rm, err := r.Resolve(ctx, p, bucket, prefix, false)
 	if err != nil {
@@ -196,7 +217,11 @@ func (r *Router) Mkdir(ctx context.Context, p *Principal, bucket, dirPath string
 	if err != nil {
 		return err
 	}
-	return r.backend.Mkdir(ctx, rm.Fs, rm.Key)
+	err = r.backend.Mkdir(ctx, rm.Fs, rm.Key)
+	if err == nil && rm.Channel.Provider == "drive" {
+		r.backend.InvalidateDriveFolderCache(rm.Channel.ID)
+	}
+	return err
 }
 
 func (r *Router) DeleteObject(ctx context.Context, p *Principal, bucket, key string, idempotent bool) error {
@@ -204,7 +229,11 @@ func (r *Router) DeleteObject(ctx context.Context, p *Principal, bucket, key str
 	if err != nil {
 		return err
 	}
-	return r.backend.DeleteObject(ctx, rm.Fs, rm.Key, idempotent)
+	err = r.backend.DeleteObject(ctx, rm.Fs, rm.Key, idempotent)
+	if err == nil && rm.Channel.Provider == "drive" {
+		r.backend.InvalidateDriveFolderCache(rm.Channel.ID)
+	}
+	return err
 }
 
 func (r *Router) RemoveAll(ctx context.Context, p *Principal, bucket, key string) error {
@@ -212,7 +241,11 @@ func (r *Router) RemoveAll(ctx context.Context, p *Principal, bucket, key string
 	if err != nil {
 		return err
 	}
-	return r.backend.RemoveAll(ctx, rm.Fs, rm.Key)
+	err = r.backend.RemoveAll(ctx, rm.Fs, rm.Key)
+	if err == nil && rm.Channel.Provider == "drive" {
+		r.backend.InvalidateDriveFolderCache(rm.Channel.ID)
+	}
+	return err
 }
 
 func (r *Router) CopyObject(ctx context.Context, p *Principal, srcBucket, srcKey, dstBucket, dstKey string) (*backend.EntryMeta, error) {
@@ -251,7 +284,25 @@ func (r *Router) Move(ctx context.Context, p *Principal, srcBucket, srcKey, dstB
 				return errors.New("cannot move directory into itself")
 			}
 		}
-		return r.backend.MoveDir(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
+		err = r.backend.MoveDir(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
+		if err == nil {
+			if srcRM.Channel.Provider == "drive" {
+				r.backend.InvalidateDriveFolderCache(srcRM.Channel.ID)
+			}
+			if dstRM.Channel.Provider == "drive" && dstRM.Channel.ID != srcRM.Channel.ID {
+				r.backend.InvalidateDriveFolderCache(dstRM.Channel.ID)
+			}
+		}
+		return err
 	}
-	return r.backend.Move(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
+	err = r.backend.Move(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
+	if err == nil {
+		if srcRM.Channel.Provider == "drive" {
+			r.backend.InvalidateDriveFolderCache(srcRM.Channel.ID)
+		}
+		if dstRM.Channel.Provider == "drive" && dstRM.Channel.ID != srcRM.Channel.ID {
+			r.backend.InvalidateDriveFolderCache(dstRM.Channel.ID)
+		}
+	}
+	return err
 }

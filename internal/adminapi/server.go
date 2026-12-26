@@ -1428,8 +1428,34 @@ func (s *Server) handleExplorerList(w http.ResponseWriter, r *http.Request, u *s
 	if pageSize > 500 {
 		pageSize = 500
 	}
-	search := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	searchRaw := strings.TrimSpace(q.Get("q"))
+	search := strings.ToLower(searchRaw)
+	cursor := strings.TrimSpace(q.Get("cursor"))
 	refresh := q.Get("refresh") == "1" || strings.EqualFold(q.Get("refresh"), "true")
+
+	// Try native backend single-page cursor pagination first (e.g. Google Drive OAuth2)
+	// so large directories never trigger a full 10,000+ file scan.
+	if res, perr := s.router.ListPage(r.Context(), nil, bucket, normPath, page, pageSize, cursor, searchRaw); perr == nil {
+		entries := res.Entries
+		if entries == nil {
+			entries = []*backend.EntryMeta{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"bucket":       bucket,
+			"path":         normPath,
+			"entries":      entries,
+			"total":        res.Total,
+			"page":         page,
+			"page_size":    pageSize,
+			"next_cursor":  res.NextCursor,
+			"has_more":     res.HasMore,
+			"native_paged": true,
+		})
+		return
+	} else if !errors.Is(perr, backend.ErrNativePaginationUnsupported) {
+		writeErr(w, http.StatusBadRequest, perr.Error())
+		return
+	}
 
 	cacheKey := strings.ToLower(strings.TrimSpace(bucket)) + "|" + normPath
 	var entries []*backend.EntryMeta
@@ -1473,12 +1499,15 @@ func (s *Server) handleExplorerList(w http.ResponseWriter, r *http.Request, u *s
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bucket":    bucket,
-		"path":      normPath,
-		"entries":   pageEntries,
-		"total":     total,
-		"page":      page,
-		"page_size": pageSize,
+		"bucket":       bucket,
+		"path":         normPath,
+		"entries":      pageEntries,
+		"total":        total,
+		"page":         page,
+		"page_size":    pageSize,
+		"next_cursor":  "",
+		"has_more":     start+len(pageEntries) < total,
+		"native_paged": false,
 	})
 }
 

@@ -61,6 +61,11 @@ type Manager struct {
 	fsCache map[string]fs.Fs
 	mappers map[string]*sqlMapper // channelID -> shared mapper so OAuth rotations propagate across mounts
 	gen     map[string]uint64     // channelID -> invalidation generation
+
+	driveMu               sync.Mutex
+	driveSvcs             map[string]*drivePagedClient
+	folderIDCache         map[string]driveFolderCacheEntry
+	driveEndpointOverride string // test hook for httptest mock Drive v3 API
 }
 
 func NewManager(rcloneConfPath, tempDir string, st *store.Store, quota *store.DiskQuota, logger *slog.Logger) (*Manager, error) {
@@ -86,9 +91,11 @@ func NewManager(rcloneConfPath, tempDir string, st *store.Store, quota *store.Di
 		quota:   quota,
 		tempDir: tempDir,
 		logger:  logger,
-		fsCache: make(map[string]fs.Fs),
-		mappers: make(map[string]*sqlMapper),
-		gen:     make(map[string]uint64),
+		fsCache:       make(map[string]fs.Fs),
+		mappers:       make(map[string]*sqlMapper),
+		gen:           make(map[string]uint64),
+		driveSvcs:     make(map[string]*drivePagedClient),
+		folderIDCache: make(map[string]driveFolderCacheEntry),
 	}
 	if err := m.SyncRcloneConfig(context.Background()); err != nil {
 		logger.Warn("initial rclone config sync warning", "err", err)
@@ -196,6 +203,10 @@ func (m *Manager) InvalidateChannel(channelID string) {
 		}
 	}
 	m.mu.Unlock()
+	m.driveMu.Lock()
+	delete(m.driveSvcs, channelID)
+	m.driveMu.Unlock()
+	m.InvalidateDriveFolderCache(channelID)
 	shutdownEvicted(evicted)
 	_ = m.SyncRcloneConfig(context.Background())
 }
@@ -216,6 +227,10 @@ func (m *Manager) InvalidateAll() {
 	m.fsCache = make(map[string]fs.Fs)
 	m.mappers = make(map[string]*sqlMapper)
 	m.mu.Unlock()
+	m.driveMu.Lock()
+	m.driveSvcs = make(map[string]*drivePagedClient)
+	m.folderIDCache = make(map[string]driveFolderCacheEntry)
+	m.driveMu.Unlock()
 	shutdownEvicted(evicted)
 }
 

@@ -1724,6 +1724,16 @@ func TestSecurityHardeningIntegration(t *testing.T) {
 	if len(seen) != 3 {
 		t.Fatalf("expected 3 unique space-containing keys across paginated ListObjectsV2, got %d: %+v", len(seen), seen)
 	}
+
+	// 11. WebAdmin index.html must disable caching so upgrades behind Cloudflare never serve stale SPA bundles
+	idxResp, err := http.Get(env.admHTTP.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = idxResp.Body.Close()
+	if cc := idxResp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("expected no-store Cache-Control on index.html, got %q", cc)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

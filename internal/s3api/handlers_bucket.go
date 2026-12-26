@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"kumafs/internal/backend"
 	"kumafs/internal/sigv4"
 	"kumafs/internal/store"
 	"kumafs/internal/vfs"
@@ -169,6 +170,76 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 	if mk := q.Get("max-keys"); mk != "" {
 		if n, err := strconv.Atoi(mk); err == nil && n >= 0 && n <= 1000 {
 			maxKeys = n
+		}
+	}
+
+	// Fast path: native single-page cursor pagination for Google Drive on ListObjectsV2 delimiter="/".
+	if isV2 && delimiter == "/" && (prefix == "" || strings.HasSuffix(prefix, "/")) && q.Get("start-after") == "" {
+		contTok := q.Get("continuation-token")
+		useNative := contTok == ""
+		driveCursor := ""
+		if contTok != "" {
+			if decoded, derr := base64.StdEncoding.DecodeString(contTok); derr == nil && strings.HasPrefix(string(decoded), "gd:") {
+				driveCursor = strings.TrimPrefix(string(decoded), "gd:")
+				useNative = true
+			}
+		}
+		if useNative {
+			encodingType := ""
+			if encodeURL {
+				encodingType = "url"
+			}
+			if maxKeys == 0 {
+				s.writeXML(w, http.StatusOK, ListBucketResultV2{
+					Xmlns:             s3XMLNS,
+					Name:              bucket,
+					Prefix:            encodeKey(prefix),
+					Delimiter:         delimiter,
+					EncodingType:      encodingType,
+					MaxKeys:           0,
+					ContinuationToken: contTok,
+				})
+				return http.StatusOK, ""
+			}
+			resPage, perr := s.router.ListPage(r.Context(), p, bucket, strings.TrimSuffix(prefix, "/"), 1, maxKeys, driveCursor, "")
+			if perr == nil {
+				var objs []ObjectXML
+				var cps []CommonPrefix
+				for _, e := range resPage.Entries {
+					if e.IsDir {
+						cps = append(cps, CommonPrefix{Prefix: encodeKey(strings.TrimSuffix(e.Key, "/") + "/")})
+					} else {
+						objs = append(objs, ObjectXML{
+							Key:          encodeKey(e.Key),
+							LastModified: e.LastModified.UTC().Format(s3TimeFormat),
+							ETag:         quoteETag(e.ETag),
+							Size:         e.Size,
+							StorageClass: "STANDARD",
+						})
+					}
+				}
+				out := ListBucketResultV2{
+					Xmlns:             s3XMLNS,
+					Name:              bucket,
+					Prefix:            encodeKey(prefix),
+					Delimiter:         delimiter,
+					EncodingType:      encodingType,
+					KeyCount:          len(objs) + len(cps),
+					MaxKeys:           maxKeys,
+					IsTruncated:       resPage.HasMore,
+					ContinuationToken: contTok,
+					Contents:          objs,
+					CommonPrefixes:    cps,
+				}
+				if resPage.HasMore && resPage.NextCursor != "" {
+					out.NextContinuationToken = base64.StdEncoding.EncodeToString([]byte("gd:" + resPage.NextCursor))
+				}
+				s.writeXML(w, http.StatusOK, out)
+				return http.StatusOK, ""
+			}
+			if !errors.Is(perr, backend.ErrNativePaginationUnsupported) {
+				return s.writeRouterErr(w, r, perr, reqID)
+			}
 		}
 	}
 

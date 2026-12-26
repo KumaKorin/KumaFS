@@ -5,6 +5,7 @@ import {
   Button,
   Card,
   CardContent,
+  Chip,
   IconButton,
   InputAdornment,
   Link,
@@ -30,6 +31,8 @@ import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded';
 import DeleteRoundedIcon from '@mui/icons-material/DeleteRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded';
+import NavigateBeforeRoundedIcon from '@mui/icons-material/NavigateBeforeRounded';
+import NavigateNextRoundedIcon from '@mui/icons-material/NavigateNextRounded';
 import { api, EntryMeta, formatBytes, Mount } from '../api';
 
 interface Props {
@@ -45,6 +48,11 @@ export default function Explorer({ notify }: Props) {
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(50);
   const [total, setTotal] = useState(0);
+  const [nativePaged, setNativePaged] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [cursorStack, setCursorStack] = useState<string[]>(['']);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [forceRefresh, setForceRefresh] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
 
@@ -59,43 +67,73 @@ export default function Explorer({ notify }: Props) {
     });
   }, []);
 
-  // Debounce directory filename search input
+  // Debounce directory filename search input and reset cursor pagination
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setSearch(searchInput.trim());
-      setPage(0);
+      const next = searchInput.trim();
+      if (next !== search) {
+        setSearch(next);
+        setPage(0);
+        setCursorStack(['']);
+      }
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, search]);
 
   const loadDir = async (
-    b = bucket,
-    p = curPath,
-    pg = page,
-    ps = rowsPerPage,
-    q = search,
-    refresh = false
+    b: string,
+    p: string,
+    pg: number,
+    ps: number,
+    q: string,
+    refresh: boolean,
+    cursor: string
   ) => {
     if (!b) return;
     setLoading(true);
     try {
-      const res = await api.explorerList(b, p, pg + 1, ps, q, refresh);
+      const res = await api.explorerList(b, p, pg + 1, ps, q, refresh, cursor);
       setEntries(res.entries || []);
+      const isNative = Boolean(res.native_paged) || (res.total ?? 0) < 0;
+      setNativePaged(isNative);
       setTotal(res.total ?? (res.entries?.length || 0));
+      setHasMore(Boolean(res.has_more));
+      if (isNative) {
+        setCursorStack((prev) => {
+          const next = prev.slice(0, pg + 1);
+          if (res.has_more && res.next_cursor) {
+            next[pg + 1] = res.next_cursor;
+          }
+          return next;
+        });
+      }
     } catch (e: any) {
       notify(e.message, 'error');
     } finally {
       setLoading(false);
+      setForceRefresh(false);
     }
   };
 
   useEffect(() => {
-    if (bucket) loadDir(bucket, curPath, page, rowsPerPage, search, false);
-  }, [bucket, curPath, page, rowsPerPage, search]);
+    if (!bucket) return;
+    const cursor = cursorStack[page] ?? '';
+    loadDir(bucket, curPath, page, rowsPerPage, search, forceRefresh, cursor);
+  }, [bucket, curPath, page, rowsPerPage, search, reloadTick]);
+
+  const resetAndReload = (refresh = true) => {
+    setPage(0);
+    setCursorStack(['']);
+    setForceRefresh(refresh);
+    setReloadTick((t) => t + 1);
+  };
 
   const navigatePath = (nextPath: string) => {
     setCurPath(nextPath);
     setPage(0);
+    setCursorStack(['']);
+    setHasMore(false);
+    setNativePaged(false);
     setSearchInput('');
     setSearch('');
   };
@@ -107,7 +145,7 @@ export default function Explorer({ notify }: Props) {
     try {
       await api.explorerMkdir(bucket, target);
       notify(`已创建文件夹 ${name}`, 'success');
-      await loadDir(bucket, curPath, page, rowsPerPage, search, true);
+      resetAndReload(true);
     } catch (e: any) {
       notify(e.message, 'error');
     }
@@ -119,7 +157,7 @@ export default function Explorer({ notify }: Props) {
     try {
       await api.explorerUpload(bucket, curPath, file);
       notify(`上传成功：${file.name}`, 'success');
-      await loadDir(bucket, curPath, page, rowsPerPage, search, true);
+      resetAndReload(true);
     } catch (err: any) {
       notify(err.message, 'error');
     } finally {
@@ -132,7 +170,7 @@ export default function Explorer({ notify }: Props) {
     try {
       await api.explorerDelete(bucket, entry.key);
       notify(`已删除 ${entry.name}`, 'success');
-      await loadDir(bucket, curPath, page, rowsPerPage, search, true);
+      resetAndReload(true);
     } catch (e: any) {
       notify(e.message, 'error');
     }
@@ -175,7 +213,7 @@ export default function Explorer({ notify }: Props) {
             <input type="file" hidden onChange={handleUpload} />
           </Button>
           <Tooltip title="强制刷新">
-            <IconButton onClick={() => loadDir(bucket, curPath, page, rowsPerPage, search, true)}>
+            <IconButton onClick={() => resetAndReload(true)}>
               <RefreshRoundedIcon />
             </IconButton>
           </Tooltip>
@@ -268,7 +306,7 @@ export default function Explorer({ notify }: Props) {
                             </Stack>
                           </TableCell>
                           <TableCell>{entry.is_dir ? '—' : formatBytes(entry.size)}</TableCell>
-                          <TableCell>{new Date(entry.last_modified).toLocaleString()}</TableCell>
+                          <TableCell>{entry.last_modified ? new Date(entry.last_modified).toLocaleString() : '—'}</TableCell>
                           <TableCell align="right">
                             {!entry.is_dir && (
                               <Tooltip title="下载">
@@ -293,20 +331,76 @@ export default function Explorer({ notify }: Props) {
                   </TableBody>
                 </Table>
               </TableContainer>
-              <TablePagination
-                component="div"
-                count={total}
-                page={page}
-                onPageChange={(_, nextPage) => setPage(nextPage)}
-                rowsPerPage={rowsPerPage}
-                onRowsPerPageChange={(e) => {
-                  setRowsPerPage(parseInt(e.target.value, 10));
-                  setPage(0);
-                }}
-                rowsPerPageOptions={[50, 100, 200]}
-                labelRowsPerPage="每页行数"
-                labelDisplayedRows={({ from, to, count }) => `第 ${from}-${to} 条，共 ${count} 条`}
-              />
+
+              {nativePaged ? (
+                <Stack
+                  direction={{ xs: 'column', sm: 'row' }}
+                  justifyContent="space-between"
+                  alignItems={{ sm: 'center' }}
+                  spacing={1.5}
+                  sx={{ pt: 2, px: 1 }}
+                >
+                  <Stack direction="row" spacing={1} alignItems="center">
+                    <Chip size="small" color="primary" variant="outlined" label="云端原生分页" />
+                    <Typography variant="body2" color="text.secondary">
+                      第 {page + 1} 页 · 本页 {entries.length} 条{hasMore ? ' · 还有更多' : ' · 已到末尾'}
+                    </Typography>
+                  </Stack>
+                  <Stack direction="row" spacing={1.5} alignItems="center">
+                    <TextField
+                      size="small"
+                      select
+                      label="每页行数"
+                      value={rowsPerPage}
+                      sx={{ minWidth: 100 }}
+                      onChange={(e) => {
+                        setRowsPerPage(parseInt(e.target.value, 10));
+                        setPage(0);
+                        setCursorStack(['']);
+                      }}
+                    >
+                      {[50, 100, 200].map((n) => (
+                        <MenuItem key={n} value={n}>
+                          {n}
+                        </MenuItem>
+                      ))}
+                    </TextField>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      startIcon={<NavigateBeforeRoundedIcon />}
+                      disabled={page === 0}
+                      onClick={() => setPage((p) => Math.max(0, p - 1))}
+                    >
+                      上一页
+                    </Button>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      endIcon={<NavigateNextRoundedIcon />}
+                      disabled={!hasMore || !cursorStack[page + 1]}
+                      onClick={() => setPage((p) => p + 1)}
+                    >
+                      下一页
+                    </Button>
+                  </Stack>
+                </Stack>
+              ) : (
+                <TablePagination
+                  component="div"
+                  count={total}
+                  page={page}
+                  onPageChange={(_, nextPage) => setPage(nextPage)}
+                  rowsPerPage={rowsPerPage}
+                  onRowsPerPageChange={(e) => {
+                    setRowsPerPage(parseInt(e.target.value, 10));
+                    setPage(0);
+                  }}
+                  rowsPerPageOptions={[50, 100, 200]}
+                  labelRowsPerPage="每页行数"
+                  labelDisplayedRows={({ from, to, count }) => `第 ${from}-${to} 条，共 ${count} 条`}
+                />
+              )}
             </>
           )}
         </CardContent>

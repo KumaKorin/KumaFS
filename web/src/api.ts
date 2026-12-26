@@ -387,7 +387,15 @@ export const api = {
       method: 'POST',
     }),
 
-  explorerList: (bucket: string, path: string, page = 1, pageSize = 50, search = '', refresh = false) => {
+  explorerList: (
+    bucket: string,
+    path: string,
+    page = 1,
+    pageSize = 50,
+    search = '',
+    refresh = false,
+    cursor = ''
+  ) => {
     const qs = new URLSearchParams({
       path,
       page: String(page),
@@ -395,6 +403,7 @@ export const api = {
     });
     if (search.trim()) qs.set('q', search.trim());
     if (refresh) qs.set('refresh', '1');
+    if (cursor) qs.set('cursor', cursor);
     return req<{
       bucket: string;
       path: string;
@@ -402,6 +411,9 @@ export const api = {
       total: number;
       page: number;
       page_size: number;
+      next_cursor?: string;
+      has_more?: boolean;
+      native_paged?: boolean;
     }>(`/api/v1/explorer/${encodeURIComponent(bucket)}?${qs.toString()}`);
   },
   explorerMkdir: (bucket: string, path: string) =>

@@ -51,6 +51,13 @@ func (m *sqlMapper) Get(key string) (value string, ok bool) {
 	return v, true
 }
 
+func (m *sqlMapper) GetPlain(key string) (value string, ok bool) {
+	m.mu.RLock()
+	v, exists := m.values[key]
+	m.mu.RUnlock()
+	return v, exists
+}
+
 func (m *sqlMapper) Set(key, value string) {
 	storeVal := value
 	if m.passwordOpts[key] && value != "" {
