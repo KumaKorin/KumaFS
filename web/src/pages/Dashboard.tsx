@@ -173,45 +173,48 @@ export default function Dashboard() {
         }}
       >
         {kpis.map((k, idx) => (
-          <Card
+          <Box
             key={k.label}
-            className="md3-card-hover"
             sx={{
               animation: 'm3eFadeSlide 340ms cubic-bezier(0.22, 1.28, 0.36, 1) both',
               animationDelay: `${idx * 45}ms`,
             }}
           >
-            <CardContent sx={{ p: 3 }}>
-              <Stack direction="row" justifyContent="space-between" alignItems="flex-start">
-                <Box sx={{ minWidth: 0 }}>
-                  <Typography variant="body2" color="text.secondary" fontWeight={600}>
-                    {k.label}
-                  </Typography>
-                  <Typography variant="h4" sx={{ mt: 1, mb: 0.5, fontVariantNumeric: 'tabular-nums' }}>
-                    {k.value}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                    {k.sub}
-                  </Typography>
-                </Box>
-                <Box
-                  sx={{
-                    width: 48,
-                    height: 48,
-                    flexShrink: 0,
-                    borderRadius: k.radius,
-                    bgcolor: k.bg,
-                    color: k.fg,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  {k.icon}
-                </Box>
-              </Stack>
-            </CardContent>
-          </Card>
+            <Card className="md3-card-hover" sx={{ height: '100%' }}>
+              <CardContent sx={{ p: 3 }}>
+                <Stack direction="row" justifyContent="space-between" alignItems="flex-start">
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" color="text.secondary" fontWeight={600}>
+                      {k.label}
+                    </Typography>
+                    <Typography variant="h4" sx={{ mt: 1, mb: 0.5, fontVariantNumeric: 'tabular-nums' }}>
+                      {k.value}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {k.sub}
+                    </Typography>
+                  </Box>
+                  <Box
+                    className="m3e-kpi-icon"
+                    sx={{
+                      width: 48,
+                      height: 48,
+                      flexShrink: 0,
+                      borderRadius: k.radius,
+                      bgcolor: k.bg,
+                      color: k.fg,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      transition: 'transform 260ms cubic-bezier(0.34, 1.36, 0.64, 1)',
+                    }}
+                  >
+                    {k.icon}
+                  </Box>
+                </Stack>
+              </CardContent>
+            </Card>
+          </Box>
         ))}
       </Box>
 
@@ -235,6 +238,9 @@ export default function Dashboard() {
                 : isDark
                 ? md3.surfaceContainerLow
                 : md3.surfaceContainerLowest,
+              '&:hover': {
+                bgcolor: isDark ? md3.surfaceContainerHigh : md3.surfaceContainer,
+              },
             }}
           >
             <CardContent sx={{ p: 3 }}>
@@ -298,13 +304,13 @@ export default function Dashboard() {
       </Box>
 
       {/* Disk Spool Quota */}
-      <Card>
+      <Card className="md3-card-hover">
         <CardContent sx={{ p: 3 }}>
           <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1.5}>
             <Box>
-              <Typography variant="subtitle1">临时分片缓冲池 (Sliding-Window Spool)</Typography>
+              <Typography variant="subtitle1">临时分片缓冲池</Typography>
               <Typography variant="caption" color="text.secondary">
-                分片数据本体仅落本地临时盘并边收边推释放，绝不占用 Redis 内存
+                大文件分片流式暂存于本地临时目录，上传完成后自动回收空间
               </Typography>
             </Box>
             <Typography variant="body2" fontWeight={600} sx={{ whiteSpace: 'nowrap', ml: 2 }}>
@@ -328,7 +334,7 @@ export default function Dashboard() {
       </Card>
 
       {/* Active Transfers */}
-      <Card>
+      <Card className="md3-card-hover">
         <CardContent sx={{ p: 3 }}>
           <Typography variant="subtitle1" mb={2}>
             实时在途传输 ({data.metrics.active_transfers.length})

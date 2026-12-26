@@ -801,3 +801,202 @@ func TestAdminAPIAndDynamicVirtualHostHotReload(t *testing.T) {
 		seenIDs[it.ID] = true
 	}
 }
+
+func TestMultiAccountIsolationAndAdminPanel(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	doJSON := func(method, p, token string, body any) (*http.Response, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		hreq, _ := http.NewRequest(method, env.admHTTP.URL+p, r)
+		if token != "" {
+			hreq.Header.Set("Authorization", "Bearer "+token)
+		}
+		hreq.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(hreq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		return res, raw
+	}
+
+	login := func(username, password string) (string, int) {
+		res, raw := doJSON(http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+			"username": username,
+			"password": password,
+		})
+		var out struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(raw, &out)
+		return out.Token, res.StatusCode
+	}
+
+	adminTok, code := login("admin", "secretpass")
+	if code != 200 || adminTok == "" {
+		t.Fatalf("admin login failed: %d", code)
+	}
+
+	// Admin creates alice and bob
+	res, raw := doJSON(http.MethodPost, "/api/v1/admin/users", adminTok, map[string]any{
+		"username":     "alice",
+		"display_name": "Alice User",
+		"password":     "alicepass1",
+		"role":         "user",
+		"enabled":      true,
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create alice failed: %d %s", res.StatusCode, string(raw))
+	}
+	var aliceUser struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &aliceUser)
+
+	res, raw = doJSON(http.MethodPost, "/api/v1/admin/users", adminTok, map[string]any{
+		"username":     "bob",
+		"display_name": "Bob User",
+		"password":     "bobpass123",
+		"role":         "user",
+		"enabled":      true,
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create bob failed: %d %s", res.StatusCode, string(raw))
+	}
+
+	aliceTok, code := login("alice", "alicepass1")
+	if code != 200 {
+		t.Fatalf("alice login failed: %d", code)
+	}
+
+	// Alice cannot access admin endpoints or mutate global settings / clear audit
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/admin/users"},
+		{http.MethodPut, "/api/v1/settings"},
+		{http.MethodDelete, "/api/v1/audit"},
+	} {
+		r, _ := doJSON(tc.method, tc.path, aliceTok, map[string]any{})
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for alice on %s %s, got %d", tc.method, tc.path, r.StatusCode)
+		}
+	}
+
+	// Alice cannot see admin's channel/mount or access admin's explorer bucket
+	r, raw := doJSON(http.MethodGet, "/api/v1/channels", aliceTok, nil)
+	if r.StatusCode != 200 || strings.TrimSpace(string(raw)) != "[]" {
+		t.Fatalf("alice should see 0 channels, got %d %s", r.StatusCode, string(raw))
+	}
+	r, _ = doJSON(http.MethodGet, "/api/v1/explorer/media", aliceTok, nil)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("alice should get 403 on admin bucket explorer, got %d", r.StatusCode)
+	}
+
+	// Alice creates her own channel, mount (alice-bkt), and wildcard credential (bucket: "*")
+	aliceDir := filepath.Join(env.baseDir, "alice-storage")
+	_ = os.MkdirAll(aliceDir, 0o755)
+	r, raw = doJSON(http.MethodPost, "/api/v1/channels", aliceTok, map[string]any{
+		"name":      "alice-local",
+		"provider":  "local",
+		"root_path": aliceDir,
+		"enabled":   true,
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("alice create channel failed: %d %s", r.StatusCode, string(raw))
+	}
+	var aliceCh store.Channel
+	_ = json.Unmarshal(raw, &aliceCh)
+
+	r, raw = doJSON(http.MethodPost, "/api/v1/mounts", aliceTok, map[string]any{
+		"bucket":     "alice-bkt",
+		"channel_id": aliceCh.ID,
+		"enabled":    true,
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("alice create mount failed: %d %s", r.StatusCode, string(raw))
+	}
+
+	r, raw = doJSON(http.MethodPost, "/api/v1/credentials", aliceTok, map[string]any{
+		"name":        "alice-s3",
+		"protocols":   []string{"s3"},
+		"permissions": []store.BucketRule{{Bucket: "*", Access: "readwrite"}},
+		"enabled":     true,
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("alice create credential failed: %d %s", r.StatusCode, string(raw))
+	}
+	var aliceCred store.Credential
+	_ = json.Unmarshal(raw, &aliceCred)
+
+	// Alice's S3 credential with bucket "*" sees ONLY alice-bkt and gets denied on admin's "media" bucket
+	aliceS3 := newS3Client(env.s3HTTP.URL, aliceCred.AccessKey, aliceCred.SecretKey, true, "")
+	bktList, err := aliceS3.ListBuckets(ctx, &s3.ListBucketsInput{})
+	if err != nil {
+		t.Fatalf("alice ListBuckets failed: %v", err)
+	}
+	if len(bktList.Buckets) != 1 || aws.ToString(bktList.Buckets[0].Name) != "alice-bkt" {
+		t.Fatalf("alice ListBuckets should only contain alice-bkt, got %+v", bktList.Buckets)
+	}
+	if _, err := aliceS3.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("alice-bkt"),
+		Key:    aws.String("hello.txt"),
+		Body:   strings.NewReader("alice-only"),
+	}); err != nil {
+		t.Fatalf("alice PutObject on own bucket failed: %v", err)
+	}
+	if _, err := aliceS3.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("hack.txt"),
+		Body:   strings.NewReader("nope"),
+	}); err == nil {
+		t.Fatalf("alice S3 PutObject on admin bucket 'media' must fail")
+	}
+
+	// Admin disables alice -> blocks both WebAdmin session (401) and S3 credential (error)
+	r, raw = doJSON(http.MethodPut, "/api/v1/admin/users/"+aliceUser.ID, adminTok, map[string]any{
+		"username":     "alice",
+		"display_name": "Alice User",
+		"role":         "user",
+		"enabled":      false,
+	})
+	if r.StatusCode != 200 {
+		t.Fatalf("disable alice failed: %d %s", r.StatusCode, string(raw))
+	}
+	r, _ = doJSON(http.MethodGet, "/api/v1/auth/me", aliceTok, nil)
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("disabled alice session should return 401, got %d", r.StatusCode)
+	}
+	if _, err := aliceS3.ListBuckets(ctx, &s3.ListBucketsInput{}); err == nil {
+		t.Fatalf("disabled alice S3 credential must fail")
+	}
+
+	// Re-enable alice works
+	r, _ = doJSON(http.MethodPut, "/api/v1/admin/users/"+aliceUser.ID, adminTok, map[string]any{
+		"username":     "alice",
+		"display_name": "Alice User",
+		"role":         "user",
+		"enabled":      true,
+	})
+	if r.StatusCode != 200 {
+		t.Fatalf("re-enable alice failed: %d", r.StatusCode)
+	}
+	if _, err := aliceS3.ListBuckets(ctx, &s3.ListBucketsInput{}); err != nil {
+		t.Fatalf("re-enabled alice S3 should work: %v", err)
+	}
+
+	// Delete without cascade -> 409; with ?cascade=true -> 200
+	r, _ = doJSON(http.MethodDelete, "/api/v1/admin/users/"+aliceUser.ID, adminTok, nil)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 deleting alice without cascade, got %d", r.StatusCode)
+	}
+	r, raw = doJSON(http.MethodDelete, "/api/v1/admin/users/"+aliceUser.ID+"?cascade=true", adminTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 cascade deleting alice, got %d %s", r.StatusCode, string(raw))
+	}
+}

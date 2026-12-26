@@ -19,12 +19,25 @@ var (
 
 // Principal represents an authenticated multi-protocol credential.
 type Principal struct {
-	ID          string
-	Name        string
-	AccessKey   string
-	SecretKey   string
-	Protocols   []string
-	Permissions []store.BucketRule
+	ID           string
+	OwnerID      string
+	OwnerIsAdmin bool
+	Name         string
+	AccessKey    string
+	SecretKey    string
+	Protocols    []string
+	Permissions  []store.BucketRule
+}
+
+// CanAccessMount enforces tenant ownership isolation across S3, WebDAV, and SFTP.
+func (p *Principal) CanAccessMount(m *store.Mount) bool {
+	if p == nil || m == nil {
+		return false
+	}
+	if p.OwnerIsAdmin || p.OwnerID == "" {
+		return true
+	}
+	return m.OwnerID == p.OwnerID
 }
 
 // AllowsProtocol reports whether this credential is permitted to use the given protocol.
@@ -92,14 +105,14 @@ func (p *Principal) CanListBucket(bucket string) bool {
 func (p *Principal) FilterBuckets(mounts []*store.Mount) []*store.Mount {
 	var out []*store.Mount
 	for _, m := range mounts {
-		if m.Enabled && p.CanListBucket(m.Bucket) {
+		if m.Enabled && p.CanAccessMount(m) && p.CanListBucket(m.Bucket) {
 			out = append(out, m)
 		}
 	}
 	return out
 }
 
-// RBAC authenticates requests across S3, WebDAV, and SFTP using SQLite credentials.
+// RBAC authenticates requests across S3, WebDAV, and SFTP using the configured store.
 type RBAC struct {
 	store *store.Store
 }
@@ -108,14 +121,27 @@ func NewRBAC(st *store.Store) *RBAC {
 	return &RBAC{store: st}
 }
 
-func toPrincipal(c *store.Credential) *Principal {
+func (r *RBAC) resolveOwner(ctx context.Context, ownerID string) (bool, error) {
+	if ownerID == "" {
+		return true, nil
+	}
+	u, err := r.store.GetUserByID(ctx, ownerID)
+	if err != nil || !u.Enabled {
+		return false, ErrForbidden
+	}
+	return u.Role == "admin", nil
+}
+
+func toPrincipal(c *store.Credential, ownerIsAdmin bool) *Principal {
 	return &Principal{
-		ID:          c.ID,
-		Name:        c.Name,
-		AccessKey:   c.AccessKey,
-		SecretKey:   c.SecretKey,
-		Protocols:   c.Protocols,
-		Permissions: c.Permissions,
+		ID:           c.ID,
+		OwnerID:      c.OwnerID,
+		OwnerIsAdmin: ownerIsAdmin,
+		Name:         c.Name,
+		AccessKey:    c.AccessKey,
+		SecretKey:    c.SecretKey,
+		Protocols:    c.Protocols,
+		Permissions:  c.Permissions,
 	}
 }
 
@@ -128,7 +154,11 @@ func (r *RBAC) AuthenticateKey(ctx context.Context, protocol, accessKey string) 
 	if !c.Enabled {
 		return nil, ErrForbidden
 	}
-	p := toPrincipal(c)
+	ownerIsAdmin, err := r.resolveOwner(ctx, c.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	p := toPrincipal(c, ownerIsAdmin)
 	if !p.AllowsProtocol(protocol) {
 		return nil, ErrForbidden
 	}
@@ -148,7 +178,11 @@ func (r *RBAC) AuthenticatePassword(ctx context.Context, protocol, username, pas
 	if subtle.ConstantTimeCompare([]byte(c.SecretKey), []byte(password)) != 1 {
 		return nil, ErrUnauthorized
 	}
-	p := toPrincipal(c)
+	ownerIsAdmin, err := r.resolveOwner(ctx, c.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	p := toPrincipal(c, ownerIsAdmin)
 	if !p.AllowsProtocol(protocol) {
 		return nil, ErrForbidden
 	}
@@ -165,7 +199,11 @@ func (r *RBAC) AuthenticateSSHPublicKey(ctx context.Context, username string, pu
 	if !c.Enabled || strings.TrimSpace(c.SSHPublicKeys) == "" {
 		return nil, ErrUnauthorized
 	}
-	p := toPrincipal(c)
+	ownerIsAdmin, err := r.resolveOwner(ctx, c.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	p := toPrincipal(c, ownerIsAdmin)
 	if !p.AllowsProtocol("sftp") {
 		return nil, ErrForbidden
 	}
@@ -196,5 +234,9 @@ func (r *RBAC) GetPrincipalByID(ctx context.Context, id string) (*Principal, err
 	if err != nil || !c.Enabled {
 		return nil, ErrUnauthorized
 	}
-	return toPrincipal(c), nil
+	ownerIsAdmin, err := r.resolveOwner(ctx, c.OwnerID)
+	if err != nil {
+		return nil, ErrUnauthorized
+	}
+	return toPrincipal(c, ownerIsAdmin), nil
 }

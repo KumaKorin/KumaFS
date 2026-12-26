@@ -186,14 +186,6 @@ export function createExpressiveTheme(mode: 'light' | 'dark'): Theme {
           '.md3-page': {
             animation: `m3eFadeSlide 320ms ${SPRING_SETTLE} both`,
           },
-          '.m3e-card-hover, .md3-card-hover': {
-            transition: `background-color 200ms ease, border-color 200ms ease, transform 240ms ${SPRING_EASING}`,
-            '&:hover': {
-              backgroundColor: isDark ? t.surfaceContainer : t.surfaceContainerLow,
-              borderColor: alpha(def.primary, isDark ? 0.45 : 0.35),
-              transform: 'translateY(-2px)',
-            },
-          },
           '.m3e-pulse-dot': {
             animation: 'm3ePulse 2.2s ease-in-out infinite',
           },
@@ -213,6 +205,18 @@ export function createExpressiveTheme(mode: 'light' | 'dark'): Theme {
             borderRadius: 24,
             backgroundColor: isDark ? t.surfaceContainerLow : t.surfaceContainerLowest,
             border: `1px solid ${alpha(t.outlineVariant, isDark ? 0.38 : 0.45)}`,
+            transition: `transform 260ms ${SPRING_EASING}, box-shadow 240ms ease, border-color 220ms ease, background-color 220ms ease`,
+            '&.m3e-card-hover:hover, &.md3-card-hover:hover': {
+              transform: 'translateY(-4px)',
+              backgroundColor: isDark ? t.surfaceContainer : t.surfaceContainerLow,
+              borderColor: alpha(def.primary, isDark ? 0.58 : 0.44),
+              boxShadow: isDark
+                ? `0 12px 28px rgba(0, 0, 0, 0.42), 0 0 0 1px ${alpha(def.primary, 0.2)}`
+                : `0 10px 26px ${alpha(def.primary, 0.14)}`,
+              '& .m3e-kpi-icon': {
+                transform: 'scale(1.08) rotate(-4deg)',
+              },
+            },
           },
         },
       },

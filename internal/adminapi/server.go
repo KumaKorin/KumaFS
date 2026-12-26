@@ -34,10 +34,11 @@ const (
 	sessionCookieName = "kumafs_session"
 	sessionTTL        = 7 * 24 * time.Hour
 
-	settingS3BaseDomains = "s3_base_domains"
-	settingS3Region      = "s3_region"
-	settingCORSOrigins   = "cors_allowed_origins"
-	settingJWTSecret     = "jwt_secret"
+	settingS3BaseDomains     = "s3_base_domains"
+	settingS3Region          = "s3_region"
+	settingCORSOrigins       = "cors_allowed_origins"
+	settingJWTSecret         = "jwt_secret"
+	settingAllowRegistration = "allow_registration"
 )
 
 var (
@@ -141,10 +142,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.version})
 	})
+	s.mux.HandleFunc("GET /api/v1/auth/config", s.handleAuthConfig)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 
-	// Protected routes
+	// Protected User Panel routes (strictly scoped to authenticated user)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.auth(s.handleMe))
 	s.mux.HandleFunc("PUT /api/v1/auth/password", s.auth(s.handleChangePassword))
 	s.mux.HandleFunc("PUT /api/v1/auth/profile", s.auth(s.handleUpdateProfile))
@@ -184,10 +187,22 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/explorer/{bucket}", s.auth(s.handleExplorerDelete))
 
 	s.mux.HandleFunc("GET /api/v1/settings", s.auth(s.handleGetSettings))
-	s.mux.HandleFunc("PUT /api/v1/settings", s.auth(s.handleUpdateSettings))
+	s.mux.HandleFunc("PUT /api/v1/settings", s.requireAdmin(s.handleUpdateSettings))
 
 	s.mux.HandleFunc("GET /api/v1/audit", s.auth(s.handleListAudit))
-	s.mux.HandleFunc("DELETE /api/v1/audit", s.auth(s.handleClearAudit))
+	s.mux.HandleFunc("DELETE /api/v1/audit", s.requireAdmin(s.handleClearAudit))
+
+	// Dedicated Admin Panel routes
+	s.mux.HandleFunc("GET /api/v1/admin/overview", s.requireAdmin(s.handleAdminOverview))
+	s.mux.HandleFunc("GET /api/v1/admin/users", s.requireAdmin(s.handleAdminListUsers))
+	s.mux.HandleFunc("POST /api/v1/admin/users", s.requireAdmin(s.handleAdminCreateUser))
+	s.mux.HandleFunc("PUT /api/v1/admin/users/{id}", s.requireAdmin(s.handleAdminUpdateUser))
+	s.mux.HandleFunc("DELETE /api/v1/admin/users/{id}", s.requireAdmin(s.handleAdminDeleteUser))
+	s.mux.HandleFunc("GET /api/v1/admin/resources", s.requireAdmin(s.handleAdminListResources))
+	s.mux.HandleFunc("DELETE /api/v1/admin/channels/{id}", s.requireAdmin(s.handleAdminDeleteChannel))
+	s.mux.HandleFunc("DELETE /api/v1/admin/mounts/{id}", s.requireAdmin(s.handleAdminDeleteMount))
+	s.mux.HandleFunc("DELETE /api/v1/admin/credentials/{id}", s.requireAdmin(s.handleAdminDeleteCredential))
+	s.mux.HandleFunc("GET /api/v1/admin/audit", s.requireAdmin(s.handleAdminAudit))
 
 	// SPA fallback
 	s.mux.Handle("/", spaHandler())
@@ -196,12 +211,85 @@ func (s *Server) routes() {
 // --- Session Auth ---
 
 type sessionPayload struct {
+	UID  string `json:"id,omitempty"`
 	User string `json:"u"`
+	Role string `json:"r,omitempty"`
 	Exp  int64  `json:"e"`
 }
 
-func (s *Server) signToken(username string) string {
-	p := sessionPayload{User: username, Exp: time.Now().Add(sessionTTL).Unix()}
+func canManageResource(u *store.AdminUser, ownerID string) bool {
+	if u == nil {
+		return false
+	}
+	return ownerID == u.ID || (u.Role == "admin" && ownerID == "")
+}
+
+func (s *Server) listChannelsForUser(ctx context.Context, u *store.AdminUser) ([]*store.Channel, error) {
+	if u.Role == "admin" {
+		all, err := s.store.ListChannels(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out []*store.Channel
+		for _, ch := range all {
+			if canManageResource(u, ch.OwnerID) {
+				out = append(out, ch)
+			}
+		}
+		return out, nil
+	}
+	return s.store.ListChannelsByOwner(ctx, u.ID)
+}
+
+func (s *Server) listMountsForUser(ctx context.Context, u *store.AdminUser) ([]*store.Mount, error) {
+	if u.Role == "admin" {
+		all, err := s.store.ListMounts(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out []*store.Mount
+		for _, m := range all {
+			if canManageResource(u, m.OwnerID) {
+				out = append(out, m)
+			}
+		}
+		return out, nil
+	}
+	return s.store.ListMountsByOwner(ctx, u.ID)
+}
+
+func (s *Server) listCredentialsForUser(ctx context.Context, u *store.AdminUser) ([]*store.Credential, error) {
+	if u.Role == "admin" {
+		all, err := s.store.ListCredentials(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out []*store.Credential
+		for _, c := range all {
+			if canManageResource(u, c.OwnerID) {
+				out = append(out, c)
+			}
+		}
+		return out, nil
+	}
+	return s.store.ListCredentialsByOwner(ctx, u.ID)
+}
+
+func (s *Server) ensureBucketAccess(w http.ResponseWriter, r *http.Request, u *store.AdminUser, bucket string) (*store.Mount, bool) {
+	m, err := s.store.GetMountByBucket(r.Context(), bucket)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "挂载不存在")
+		return nil, false
+	}
+	if !canManageResource(u, m.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权访问其他账号的挂载空间")
+		return nil, false
+	}
+	return m, true
+}
+
+func (s *Server) signToken(u *store.AdminUser) string {
+	p := sessionPayload{UID: u.ID, User: u.Username, Role: u.Role, Exp: time.Now().Add(sessionTTL).Unix()}
 	raw, _ := json.Marshal(p)
 	b64 := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, s.jwtSecret)
@@ -210,29 +298,29 @@ func (s *Server) signToken(username string) string {
 	return b64 + "." + sig
 }
 
-func (s *Server) verifyToken(tok string) (string, bool) {
+func (s *Server) verifyToken(tok string) (*sessionPayload, bool) {
 	parts := strings.Split(tok, ".")
 	if len(parts) != 2 {
-		return "", false
+		return nil, false
 	}
 	mac := hmac.New(sha256.New, s.jwtSecret)
 	mac.Write([]byte(parts[0]))
 	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
-		return "", false
+		return nil, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", false
+		return nil, false
 	}
 	var p sessionPayload
 	if json.Unmarshal(raw, &p) != nil || p.User == "" || time.Now().Unix() > p.Exp {
-		return "", false
+		return nil, false
 	}
-	return p.User, true
+	return &p, true
 }
 
-func (s *Server) auth(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *store.AdminUser)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := ""
 		if c, err := r.Cookie(sessionCookieName); err == nil {
@@ -244,13 +332,34 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, string)) htt
 				tok = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
 			}
 		}
-		user, ok := s.verifyToken(tok)
+		p, ok := s.verifyToken(tok)
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "未登录或会话已过期")
 			return
 		}
-		next(w, r, user)
+		var u *store.AdminUser
+		var err error
+		if p.UID != "" {
+			u, err = s.store.GetUserByID(r.Context(), p.UID)
+		} else {
+			u, err = s.store.GetAdminUser(r.Context(), p.User)
+		}
+		if err != nil || !u.Enabled {
+			writeErr(w, http.StatusUnauthorized, "账号不存在、已禁用或会话已失效")
+			return
+		}
+		next(w, r, u)
 	}
+}
+
+func (s *Server) requireAdmin(next func(http.ResponseWriter, *http.Request, *store.AdminUser)) http.HandlerFunc {
+	return s.auth(func(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
+		if u.Role != "admin" {
+			writeErr(w, http.StatusForbidden, "需要管理员权限")
+			return
+		}
+		next(w, r, u)
+	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +378,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
-	tok := s.signToken(u.Username)
+	if !u.Enabled {
+		s.recordAudit(r, username, "AdminLogin", "", "", http.StatusForbidden, 0, "AccountDisabled")
+		writeErr(w, http.StatusForbidden, "账号已被禁用")
+		return
+	}
+	tok := s.signToken(u)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    tok,
@@ -279,14 +393,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 	s.recordAudit(r, u.Username, "AdminLogin", "", "", http.StatusOK, 0, "")
-	writeJSON(w, http.StatusOK, map[string]any{"username": u.Username, "token": tok})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           u.ID,
+		"username":     u.Username,
+		"display_name": u.DisplayName,
+		"role":         u.Role,
+		"token":        tok,
+	})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	user := "admin"
+	user := "unknown"
 	if c, err := r.Cookie(sessionCookieName); err == nil {
-		if u, ok := s.verifyToken(c.Value); ok {
-			user = u
+		if p, ok := s.verifyToken(c.Value); ok {
+			user = p.User
 		}
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -300,33 +420,40 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, user string) {
-	writeJSON(w, http.StatusOK, map[string]any{"username": user, "version": s.version})
+func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, u *store.AdminUser) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           u.ID,
+		"username":     u.Username,
+		"display_name": u.DisplayName,
+		"role":         u.Role,
+		"version":      s.version,
+	})
 }
 
-func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var req struct {
-		CurrentPassword string `json:"current_password"`
-		NewUsername     string `json:"new_username"`
-		NewPassword     string `json:"new_password"`
+		CurrentPassword string  `json:"current_password"`
+		NewUsername     string  `json:"new_username"`
+		DisplayName     *string `json:"display_name"`
+		NewPassword     string  `json:"new_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	u, err := s.store.GetAdminUser(r.Context(), user)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)) != nil {
-		s.recordAudit(r, user, "AdminUpdateProfile", "", "", http.StatusForbidden, 0, "WrongCurrentPassword")
+	oldUsername := u.Username
+	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)) != nil {
+		s.recordAudit(r, u.Username, "AdminUpdateProfile", "", "", http.StatusForbidden, 0, "WrongCurrentPassword")
 		writeErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
 
 	newUsername := strings.TrimSpace(req.NewUsername)
 	if newUsername == "" {
-		newUsername = user
+		newUsername = u.Username
 	}
-	if len(newUsername) < 2 || len(newUsername) > 32 {
-		writeErr(w, http.StatusBadRequest, "用户名长度需在 2-32 个字符之间")
+	if !usernameRe.MatchString(newUsername) {
+		writeErr(w, http.StatusBadRequest, "用户名须以字母或数字开头，长度 2-32 位，仅支持字母、数字、_、.、-")
 		return
 	}
 
@@ -344,17 +471,23 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, use
 		newHash = string(h)
 	}
 
-	if err := s.store.RenameAdminUser(r.Context(), user, newUsername, newHash); err != nil {
+	u.Username = newUsername
+	if req.DisplayName != nil {
+		u.DisplayName = strings.TrimSpace(*req.DisplayName)
+	}
+	u.PasswordHash = newHash
+
+	if err := s.store.UpdateUser(r.Context(), u); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, user, "AdminUpdateProfile", "", newUsername, status, 0, err.Error())
+		s.recordAudit(r, oldUsername, "AdminUpdateProfile", "", newUsername, status, 0, err.Error())
 		writeErr(w, status, err.Error())
 		return
 	}
 
-	tok := s.signToken(newUsername)
+	tok := s.signToken(u)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    tok,
@@ -363,18 +496,24 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, use
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
-	detail := newUsername
-	if user != newUsername {
-		detail = user + " -> " + newUsername
+	detail := u.Username
+	if oldUsername != u.Username {
+		detail = oldUsername + " -> " + u.Username
 	}
 	if req.NewPassword != "" {
 		detail += " (password updated)"
 	}
-	s.recordAudit(r, newUsername, "AdminUpdateProfile", "", detail, http.StatusOK, 0, "")
-	writeJSON(w, http.StatusOK, map[string]any{"username": newUsername, "token": tok})
+	s.recordAudit(r, u.Username, "AdminUpdateProfile", "", detail, http.StatusOK, 0, "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           u.ID,
+		"username":     u.Username,
+		"display_name": u.DisplayName,
+		"role":         u.Role,
+		"token":        tok,
+	})
 }
 
-func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
@@ -387,9 +526,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, us
 		writeErr(w, http.StatusBadRequest, "新密码长度至少 6 位")
 		return
 	}
-	u, err := s.store.GetAdminUser(r.Context(), user)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)) != nil {
-		s.recordAudit(r, user, "AdminChangePassword", "", "", http.StatusForbidden, 0, "WrongCurrentPassword")
+	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)) != nil {
+		s.recordAudit(r, u.Username, "AdminChangePassword", "", "", http.StatusForbidden, 0, "WrongCurrentPassword")
 		writeErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
@@ -398,21 +536,22 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, us
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := s.store.UpsertAdminUser(r.Context(), user, string(hash)); err != nil {
+	u.PasswordHash = string(hash)
+	if err := s.store.UpdateUser(r.Context(), u); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "AdminChangePassword", "", user, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "AdminChangePassword", "", u.Username, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --- Overview & Providers ---
 
-func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	ctx := r.Context()
-	channels, _ := s.store.ListChannels(ctx)
-	mounts, _ := s.store.ListMounts(ctx)
-	creds, _ := s.store.ListCredentials(ctx)
+	channels, _ := s.listChannelsForUser(ctx, u)
+	mounts, _ := s.listMountsForUser(ctx, u)
+	creds, _ := s.listCredentialsForUser(ctx, u)
 	region, domains, cors := s.s3Srv.RuntimeSettings()
 
 	healthy := 0
@@ -421,10 +560,27 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 			healthy++
 		}
 	}
+
+	metricsSnap := s.router.Metrics().Snapshot()
+	if u.Role != "admin" {
+		ownedBuckets := map[string]bool{}
+		for _, m := range mounts {
+			ownedBuckets[strings.ToLower(m.Bucket)] = true
+		}
+		filtered := make([]vfs.ActiveTransferSnapshot, 0)
+		for _, tr := range metricsSnap.ActiveTransfers {
+			if ownedBuckets[strings.ToLower(tr.Bucket)] {
+				filtered = append(filtered, tr)
+			}
+		}
+		metricsSnap.ActiveTransfers = filtered
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":              s.version,
 		"db_driver":            s.store.Driver(),
 		"multipart_store":      s.multipartStore,
+		"allow_registration":   s.allowRegistration(r),
 		"admin_listen":         s.cfg.AdminListen,
 		"s3_listen":            s.cfg.S3Listen,
 		"webdav_listen":        s.cfg.WebDAVListen,
@@ -433,7 +589,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 		"s3_base_domains":      domains,
 		"cors_allowed_origins": cors,
 		"quota":                s.quota.Snapshot(),
-		"metrics":              s.router.Metrics().Snapshot(),
+		"metrics":              metricsSnap,
 		"counts": map[string]int{
 			"channels":         len(channels),
 			"healthy_channels": healthy,
@@ -443,14 +599,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ string
 	})
 }
 
-func (s *Server) handleListProviders(w http.ResponseWriter, _ *http.Request, _ string) {
+func (s *Server) handleListProviders(w http.ResponseWriter, _ *http.Request, _ *store.AdminUser) {
 	writeJSON(w, http.StatusOK, backend.ListProviders())
 }
 
 // --- Channels ---
 
-func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request, _ string) {
-	list, err := s.store.ListChannels(r.Context())
+func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
+	list, err := s.listChannelsForUser(r.Context(), u)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -461,7 +617,7 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request, _ st
 	writeJSON(w, http.StatusOK, list)
 }
 
-func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var ch store.Channel
 	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误: "+err.Error())
@@ -478,26 +634,31 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 	ch.ID = uuid.NewString()
+	ch.OwnerID = u.ID
 	ch.Status = "unknown"
 	if err := s.store.CreateChannel(r.Context(), &ch); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, user, "CreateChannel", "", ch.Name, status, 0, err.Error())
+		s.recordAudit(r, u.Username, "CreateChannel", "", ch.Name, status, 0, err.Error())
 		writeErr(w, status, err.Error())
 		return
 	}
 	s.router.Backend().InvalidateChannel(ch.ID)
-	s.recordAudit(r, user, "CreateChannel", ch.Provider, ch.Name, http.StatusCreated, 0, "")
+	s.recordAudit(r, u.Username, "CreateChannel", ch.Provider, ch.Name, http.StatusCreated, 0, "")
 	writeJSON(w, http.StatusCreated, ch)
 }
 
-func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	id := r.PathValue("id")
 	existing, err := s.store.GetChannel(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "通道不存在")
+		return
+	}
+	if !canManageResource(u, existing.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的存储通道")
 		return
 	}
 	var req store.Channel
@@ -506,6 +667,7 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 	req.ID = id
+	req.OwnerID = existing.OwnerID
 	req.Name = strings.TrimSpace(req.Name)
 	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
 	if !channelNameRe.MatchString(req.Name) {
@@ -519,28 +681,34 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request, use
 		if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, user, "UpdateChannel", req.Provider, req.Name, status, 0, err.Error())
+		s.recordAudit(r, u.Username, "UpdateChannel", req.Provider, req.Name, status, 0, err.Error())
 		writeErr(w, status, err.Error())
 		return
 	}
 	s.router.Backend().InvalidateChannel(id)
-	s.recordAudit(r, user, "UpdateChannel", req.Provider, req.Name, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "UpdateChannel", req.Provider, req.Name, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, req)
 }
 
-func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	id := r.PathValue("id")
-	name := id
-	if existing, err := s.store.GetChannel(r.Context(), id); err == nil {
-		name = existing.Name
+	existing, err := s.store.GetChannel(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "通道不存在")
+		return
 	}
+	if !canManageResource(u, existing.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的存储通道")
+		return
+	}
+	name := existing.Name
 	if err := s.store.DeleteChannel(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "通道不存在")
 			return
 		}
 		if errors.Is(err, store.ErrConflict) {
-			s.recordAudit(r, user, "DeleteChannel", "", name, http.StatusConflict, 0, "Mounted")
+			s.recordAudit(r, u.Username, "DeleteChannel", "", name, http.StatusConflict, 0, "Mounted")
 			writeErr(w, http.StatusConflict, "该通道仍被虚拟挂载引用，请先解除挂载")
 			return
 		}
@@ -548,21 +716,25 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 	s.router.Backend().InvalidateChannel(id)
-	s.recordAudit(r, user, "DeleteChannel", "", name, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "DeleteChannel", "", name, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	id := r.PathValue("id")
 	ch, err := s.store.GetChannel(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "通道不存在")
 		return
 	}
+	if !canManageResource(u, ch.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的存储通道")
+		return
+	}
 	latency, count, terr := s.router.Backend().TestChannel(r.Context(), ch)
 	if terr != nil {
 		_ = s.store.UpdateChannelStatus(r.Context(), id, "error", terr.Error())
-		s.recordAudit(r, user, "TestChannel", ch.Provider, ch.Name, http.StatusBadGateway, 0, terr.Error())
+		s.recordAudit(r, u.Username, "TestChannel", ch.Provider, ch.Name, http.StatusBadGateway, 0, terr.Error())
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latency.Milliseconds(),
@@ -571,7 +743,7 @@ func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request, user 
 		return
 	}
 	_ = s.store.UpdateChannelStatus(r.Context(), id, "healthy", fmt.Sprintf("OK (%d entries, %dms)", count, latency.Milliseconds()))
-	s.recordAudit(r, user, "TestChannel", ch.Provider, ch.Name, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "TestChannel", ch.Provider, ch.Name, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"latency_ms": latency.Milliseconds(),
@@ -579,7 +751,7 @@ func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request, user 
 	})
 }
 
-func (s *Server) handleTestDraftChannel(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleTestDraftChannel(w http.ResponseWriter, r *http.Request, _ *store.AdminUser) {
 	var ch store.Channel
 	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -597,7 +769,7 @@ func (s *Server) handleTestDraftChannel(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "latency_ms": latency.Milliseconds(), "entries": count})
 }
 
-func (s *Server) handleImportRclone(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleImportRclone(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var req struct {
 		Content string `json:"content"`
 	}
@@ -615,6 +787,7 @@ func (s *Server) handleImportRclone(w http.ResponseWriter, r *http.Request, user
 	for _, sec := range sections {
 		ch := &store.Channel{
 			ID:       uuid.NewString(),
+			OwnerID:  u.ID,
 			Name:     sec.Name,
 			Provider: sec.Provider,
 			RootPath: sec.RootPath,
@@ -630,13 +803,13 @@ func (s *Server) handleImportRclone(w http.ResponseWriter, r *http.Request, user
 	}
 	s.router.Backend().InvalidateAll()
 	_ = s.router.Backend().SyncRcloneConfig(r.Context())
-	s.recordAudit(r, user, "ImportRclone", "", strings.Join(created, ","), http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "ImportRclone", "", strings.Join(created, ","), http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"created": created, "skipped": skipped})
 }
 
 // --- OAuth Helper ---
 
-func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request, _ *store.AdminUser) {
 	var req OAuthStartRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -650,7 +823,7 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request, _ stri
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOAuthExchange(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleOAuthExchange(w http.ResponseWriter, r *http.Request, _ *store.AdminUser) {
 	var req OAuthExchangeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -666,8 +839,8 @@ func (s *Server) handleOAuthExchange(w http.ResponseWriter, r *http.Request, _ s
 
 // --- Mounts ---
 
-func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request, _ string) {
-	list, err := s.store.ListMounts(r.Context())
+func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
+	list, err := s.listMountsForUser(r.Context(), u)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -678,7 +851,7 @@ func (s *Server) handleListMounts(w http.ResponseWriter, r *http.Request, _ stri
 	writeJSON(w, http.StatusOK, list)
 }
 
-func (s *Server) handleCreateMount(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleCreateMount(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var m store.Mount
 	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -689,33 +862,58 @@ func (s *Server) handleCreateMount(w http.ResponseWriter, r *http.Request, user 
 		writeErr(w, http.StatusBadRequest, "Bucket 名称须为 3-63 位小写字母、数字、连字符或点（兼容 S3 虚拟域名风格）")
 		return
 	}
-	if _, err := s.store.GetChannel(r.Context(), m.ChannelID); err != nil {
+	ch, err := s.store.GetChannel(r.Context(), m.ChannelID)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "关联的存储通道不存在")
 		return
 	}
+	if !canManageResource(u, ch.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权使用其他账号的存储通道")
+		return
+	}
 	m.ID = uuid.NewString()
+	m.OwnerID = u.ID
 	m.SubPath = backend.NormalizeRelPath(m.SubPath)
 	if err := s.store.CreateMount(r.Context(), &m); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, user, "CreateMount", m.Bucket, m.SubPath, status, 0, err.Error())
+		s.recordAudit(r, u.Username, "CreateMount", m.Bucket, m.SubPath, status, 0, err.Error())
 		writeErr(w, status, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "CreateMount", m.Bucket, m.SubPath, http.StatusCreated, 0, "")
+	s.recordAudit(r, u.Username, "CreateMount", m.Bucket, m.SubPath, http.StatusCreated, 0, "")
 	writeJSON(w, http.StatusCreated, m)
 }
 
-func (s *Server) handleUpdateMount(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleUpdateMount(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	id := r.PathValue("id")
+	existing, err := s.store.GetMount(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "挂载不存在")
+		return
+	}
+	if !canManageResource(u, existing.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的挂载空间")
+		return
+	}
 	var m store.Mount
 	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	ch, err := s.store.GetChannel(r.Context(), m.ChannelID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "关联的存储通道不存在")
+		return
+	}
+	if !canManageResource(u, ch.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权使用其他账号的存储通道")
+		return
+	}
 	m.ID = id
+	m.OwnerID = existing.OwnerID
 	m.Bucket = strings.ToLower(strings.TrimSpace(m.Bucket))
 	if !bucketNameRe.MatchString(m.Bucket) {
 		writeErr(w, http.StatusBadRequest, "Bucket 名称格式无效")
@@ -729,21 +927,27 @@ func (s *Server) handleUpdateMount(w http.ResponseWriter, r *http.Request, user 
 		} else if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, user, "UpdateMount", m.Bucket, m.SubPath, status, 0, err.Error())
+		s.recordAudit(r, u.Username, "UpdateMount", m.Bucket, m.SubPath, status, 0, err.Error())
 		writeErr(w, status, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "UpdateMount", m.Bucket, m.SubPath, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "UpdateMount", m.Bucket, m.SubPath, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, m)
 }
 
-func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	id := r.PathValue("id")
-	bucket := id
-	if m, err := s.store.GetMount(r.Context(), id); err == nil {
-		bucket = m.Bucket
-		_ = s.store.DeleteBucketCORS(r.Context(), m.Bucket)
+	m, err := s.store.GetMount(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "挂载不存在")
+		return
 	}
+	if !canManageResource(u, m.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的挂载空间")
+		return
+	}
+	bucket := m.Bucket
+	_ = s.store.DeleteBucketCORS(r.Context(), m.Bucket)
 	if err := s.store.DeleteMount(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "挂载不存在")
@@ -752,24 +956,32 @@ func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request, user 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "DeleteMount", bucket, "", http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "DeleteMount", bucket, "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleGetMountCORS(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleGetMountCORS(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	m, err := s.store.GetMount(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "挂载不存在")
+		return
+	}
+	if !canManageResource(u, m.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权访问其他账号的挂载空间")
 		return
 	}
 	xmlStr, _ := s.store.GetBucketCORS(r.Context(), m.Bucket)
 	writeJSON(w, http.StatusOK, map[string]any{"bucket": m.Bucket, "cors_xml": xmlStr})
 }
 
-func (s *Server) handlePutMountCORS(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handlePutMountCORS(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	m, err := s.store.GetMount(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "挂载不存在")
+		return
+	}
+	if !canManageResource(u, m.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的挂载空间")
 		return
 	}
 	var req struct {
@@ -783,25 +995,29 @@ func (s *Server) handlePutMountCORS(w http.ResponseWriter, r *http.Request, user
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "PutMountCORS", m.Bucket, "", http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "PutMountCORS", m.Bucket, "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleDeleteMountCORS(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleDeleteMountCORS(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	m, err := s.store.GetMount(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "挂载不存在")
 		return
 	}
+	if !canManageResource(u, m.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的挂载空间")
+		return
+	}
 	_ = s.store.DeleteBucketCORS(r.Context(), m.Bucket)
-	s.recordAudit(r, user, "DeleteMountCORS", m.Bucket, "", http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "DeleteMountCORS", m.Bucket, "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --- Credentials ---
 
-func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request, _ string) {
-	list, err := s.store.ListCredentials(r.Context())
+func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
+	list, err := s.listCredentialsForUser(r.Context(), u)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -812,7 +1028,24 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request, _
 	writeJSON(w, http.StatusOK, list)
 }
 
-func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) validateCredentialPermissions(r *http.Request, u *store.AdminUser, perms []store.BucketRule) (string, bool) {
+	if u.Role == "admin" {
+		return "", true
+	}
+	for _, rule := range perms {
+		rb := strings.ToLower(strings.TrimSpace(rule.Bucket))
+		if rb == "" || rb == "*" {
+			continue
+		}
+		m, err := s.store.GetMountByBucket(r.Context(), rb)
+		if err != nil || !canManageResource(u, m.OwnerID) {
+			return fmt.Sprintf("无权为 Bucket %q 签发凭证权限", rule.Bucket), false
+		}
+	}
+	return "", true
+}
+
+func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var c store.Credential
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -838,32 +1071,51 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request, 
 	if len(c.Permissions) == 0 {
 		c.Permissions = []store.BucketRule{{Bucket: "*", Access: "readwrite"}}
 	}
+	if msg, ok := s.validateCredentialPermissions(r, u, c.Permissions); !ok {
+		writeErr(w, http.StatusForbidden, msg)
+		return
+	}
 	c.ID = uuid.NewString()
+	c.OwnerID = u.ID
 	if err := s.store.CreateCredential(r.Context(), &c); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, user, "CreateCredential", "", c.AccessKey, status, 0, err.Error())
+		s.recordAudit(r, u.Username, "CreateCredential", "", c.AccessKey, status, 0, err.Error())
 		writeErr(w, status, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "CreateCredential", strings.Join(c.Protocols, ","), c.Name+" ("+c.AccessKey+")", http.StatusCreated, 0, "")
+	s.recordAudit(r, u.Username, "CreateCredential", strings.Join(c.Protocols, ","), c.Name+" ("+c.AccessKey+")", http.StatusCreated, 0, "")
 	writeJSON(w, http.StatusCreated, c)
 }
 
-func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	id := r.PathValue("id")
+	existing, err := s.store.GetCredential(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "凭证不存在")
+		return
+	}
+	if !canManageResource(u, existing.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的访问凭证")
+		return
+	}
 	var c store.Credential
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
 	c.ID = id
+	c.OwnerID = existing.OwnerID
 	c.Name = strings.TrimSpace(c.Name)
 	c.AccessKey = strings.TrimSpace(c.AccessKey)
 	if c.AccessKey == "" || c.SecretKey == "" {
 		writeErr(w, http.StatusBadRequest, "AccessKey 与 SecretKey 不能为空")
+		return
+	}
+	if msg, ok := s.validateCredentialPermissions(r, u, c.Permissions); !ok {
+		writeErr(w, http.StatusForbidden, msg)
 		return
 	}
 	if err := s.store.UpdateCredential(r.Context(), &c); err != nil {
@@ -873,29 +1125,35 @@ func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request, 
 		} else if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, user, "UpdateCredential", "", c.AccessKey, status, 0, err.Error())
+		s.recordAudit(r, u.Username, "UpdateCredential", "", c.AccessKey, status, 0, err.Error())
 		writeErr(w, status, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "UpdateCredential", strings.Join(c.Protocols, ","), c.Name+" ("+c.AccessKey+")", http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "UpdateCredential", strings.Join(c.Protocols, ","), c.Name+" ("+c.AccessKey+")", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, c)
 }
 
-func (s *Server) handleDeleteCredential(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleDeleteCredential(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	id := r.PathValue("id")
-	label := id
-	if existing, err := s.store.GetCredential(r.Context(), id); err == nil {
-		label = existing.Name + " (" + existing.AccessKey + ")"
+	existing, err := s.store.GetCredential(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "凭证不存在")
+		return
 	}
+	if !canManageResource(u, existing.OwnerID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他账号的访问凭证")
+		return
+	}
+	label := existing.Name + " (" + existing.AccessKey + ")"
 	if err := s.store.DeleteCredential(r.Context(), id); err != nil {
 		writeErr(w, http.StatusNotFound, "凭证不存在")
 		return
 	}
-	s.recordAudit(r, user, "DeleteCredential", "", label, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "DeleteCredential", "", label, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleGenerateKeys(w http.ResponseWriter, _ *http.Request, _ string) {
+func (s *Server) handleGenerateKeys(w http.ResponseWriter, _ *http.Request, _ *store.AdminUser) {
 	ak, sk := GenerateAKSK()
 	writeJSON(w, http.StatusOK, map[string]string{"access_key": ak, "secret_key": sk})
 }
@@ -918,8 +1176,11 @@ func GenerateAKSK() (accessKey, secretKey string) {
 
 // --- Online Explorer ---
 
-func (s *Server) handleExplorerList(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleExplorerList(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	bucket := r.PathValue("bucket")
+	if _, ok := s.ensureBucketAccess(w, r, u, bucket); !ok {
+		return
+	}
 	rel := r.URL.Query().Get("path")
 	entries, err := s.router.List(r.Context(), nil, bucket, rel)
 	if err != nil {
@@ -933,8 +1194,11 @@ func (s *Server) handleExplorerList(w http.ResponseWriter, r *http.Request, _ st
 	})
 }
 
-func (s *Server) handleExplorerMkdir(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleExplorerMkdir(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	bucket := r.PathValue("bucket")
+	if _, ok := s.ensureBucketAccess(w, r, u, bucket); !ok {
+		return
+	}
 	var req struct {
 		Path string `json:"path"`
 	}
@@ -943,16 +1207,19 @@ func (s *Server) handleExplorerMkdir(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 	if err := s.router.Mkdir(r.Context(), nil, bucket, req.Path); err != nil {
-		s.recordAudit(r, user, "ExplorerMkdir", bucket, req.Path, http.StatusBadRequest, 0, err.Error())
+		s.recordAudit(r, u.Username, "ExplorerMkdir", bucket, req.Path, http.StatusBadRequest, 0, err.Error())
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "ExplorerMkdir", bucket, req.Path, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "ExplorerMkdir", bucket, req.Path, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleExplorerUpload(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleExplorerUpload(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	bucket := r.PathValue("bucket")
+	if _, ok := s.ensureBucketAccess(w, r, u, bucket); !ok {
+		return
+	}
 	if err := r.ParseMultipartForm(32 * 1024 * 1024); err != nil {
 		writeErr(w, http.StatusBadRequest, "解析上传表单失败: "+err.Error())
 		return
@@ -972,16 +1239,19 @@ func (s *Server) handleExplorerUpload(w http.ResponseWriter, r *http.Request, us
 	}
 	meta, etag, err := s.router.PutStream(r.Context(), nil, bucket, key, file, hdr.Size, ct, time.Now().UTC())
 	if err != nil {
-		s.recordAudit(r, user, "ExplorerUpload", bucket, key, http.StatusInternalServerError, hdr.Size, err.Error())
+		s.recordAudit(r, u.Username, "ExplorerUpload", bucket, key, http.StatusInternalServerError, hdr.Size, err.Error())
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "ExplorerUpload", bucket, key, http.StatusOK, hdr.Size, "")
+	s.recordAudit(r, u.Username, "ExplorerUpload", bucket, key, http.StatusOK, hdr.Size, "")
 	writeJSON(w, http.StatusOK, map[string]any{"meta": meta, "etag": etag})
 }
 
-func (s *Server) handleExplorerDownload(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleExplorerDownload(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	bucket := r.PathValue("bucket")
+	if _, ok := s.ensureBucketAccess(w, r, u, bucket); !ok {
+		return
+	}
 	rel := r.URL.Query().Get("path")
 	rc, meta, _, _, length, err := s.router.OpenStream(r.Context(), nil, bucket, rel, -1, -1)
 	if err != nil {
@@ -1000,26 +1270,30 @@ func (s *Server) handleExplorerDownload(w http.ResponseWriter, r *http.Request, 
 	_, _ = io.Copy(w, rc)
 }
 
-func (s *Server) handleExplorerDelete(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleExplorerDelete(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	bucket := r.PathValue("bucket")
+	if _, ok := s.ensureBucketAccess(w, r, u, bucket); !ok {
+		return
+	}
 	rel := r.URL.Query().Get("path")
 	if err := s.router.RemoveAll(r.Context(), nil, bucket, rel); err != nil {
-		s.recordAudit(r, user, "ExplorerDelete", bucket, rel, http.StatusBadRequest, 0, err.Error())
+		s.recordAudit(r, u.Username, "ExplorerDelete", bucket, rel, http.StatusBadRequest, 0, err.Error())
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "ExplorerDelete", bucket, rel, http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "ExplorerDelete", bucket, rel, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --- Settings ---
 
-func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request, _ string) {
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request, _ *store.AdminUser) {
 	region, domains, corsOrigins := s.s3Srv.RuntimeSettings()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"s3_region":            region,
 		"s3_base_domains":      domains,
 		"cors_allowed_origins": corsOrigins,
+		"allow_registration":   s.allowRegistration(r),
 		"s3_listen":            s.cfg.S3Listen,
 		"webdav_listen":        s.cfg.WebDAVListen,
 		"sftp_listen":          s.cfg.SFTPListen,
@@ -1029,11 +1303,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request, _ str
 	})
 }
 
-func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var req struct {
 		S3Region           string   `json:"s3_region"`
 		S3BaseDomains      []string `json:"s3_base_domains"`
 		CORSAllowedOrigins []string `json:"cors_allowed_origins"`
+		AllowRegistration  *bool    `json:"allow_registration"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -1051,19 +1326,27 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, us
 	_ = s.store.SetSetting(r.Context(), settingS3Region, region)
 	_ = s.store.SetSetting(r.Context(), settingS3BaseDomains, string(dBytes))
 	_ = s.store.SetSetting(r.Context(), settingCORSOrigins, string(cBytes))
+	if req.AllowRegistration != nil {
+		val := "false"
+		if *req.AllowRegistration {
+			val = "true"
+		}
+		_ = s.store.SetSetting(r.Context(), settingAllowRegistration, val)
+	}
 
 	s.s3Srv.UpdateRuntimeSettings(region, domains, corsOrigins)
-	s.recordAudit(r, user, "UpdateSettings", region, strings.Join(domains, ","), http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "UpdateSettings", region, strings.Join(domains, ","), http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"s3_region":            region,
 		"s3_base_domains":      domains,
 		"cors_allowed_origins": corsOrigins,
+		"allow_registration":   s.allowRegistration(r),
 	})
 }
 
 // --- Audit Logs ---
 
-func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request, _ string) {
+func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	q := r.URL.Query()
 	page := 1
 	if p, err := strconv.Atoi(q.Get("page")); err == nil && p >= 1 {
@@ -1078,7 +1361,25 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request, _ strin
 	if pageSize > 200 {
 		pageSize = 200
 	}
-	logs, total, err := s.store.ListAuditLogsPage(r.Context(), q.Get("protocol"), q.Get("bucket"), page, pageSize)
+
+	var logs []*store.AuditLog
+	var total int64
+	var err error
+	if u.Role != "admin" || strings.EqualFold(q.Get("scope"), "mine") {
+		creds, _ := s.store.ListCredentialsByOwner(r.Context(), u.ID)
+		mounts, _ := s.store.ListMountsByOwner(r.Context(), u.ID)
+		accessKeys := make([]string, 0, len(creds))
+		for _, c := range creds {
+			accessKeys = append(accessKeys, c.AccessKey)
+		}
+		buckets := make([]string, 0, len(mounts))
+		for _, m := range mounts {
+			buckets = append(buckets, m.Bucket)
+		}
+		logs, total, err = s.store.ListAuditLogsPageForUser(r.Context(), u.Username, accessKeys, buckets, q.Get("protocol"), q.Get("bucket"), page, pageSize)
+	} else {
+		logs, total, err = s.store.ListAuditLogsPageFiltered(r.Context(), q.Get("protocol"), q.Get("bucket"), q.Get("principal"), page, pageSize)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1094,12 +1395,12 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request, _ strin
 	})
 }
 
-func (s *Server) handleClearAudit(w http.ResponseWriter, r *http.Request, user string) {
+func (s *Server) handleClearAudit(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	if err := s.store.ClearAuditLogs(r.Context()); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordAudit(r, user, "ClearAuditLogs", "", "", http.StatusOK, 0, "")
+	s.recordAudit(r, u.Username, "ClearAuditLogs", "", "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

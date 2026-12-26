@@ -27,8 +27,34 @@ export interface ProviderSchema {
   options: OptionSchema[];
 }
 
+export interface AuthUser {
+  id: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'user';
+  version?: string;
+}
+
+export interface ResourceCount {
+  channels: number;
+  mounts: number;
+  credentials: number;
+}
+
+export interface UserWithCounts {
+  id: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'user';
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+  counts: ResourceCount;
+}
+
 export interface Channel {
   id: string;
+  owner_id?: string;
   name: string;
   provider: string;
   root_path: string;
@@ -42,6 +68,7 @@ export interface Channel {
 
 export interface Mount {
   id: string;
+  owner_id?: string;
   bucket: string;
   channel_id: string;
   sub_path: string;
@@ -61,6 +88,7 @@ export interface BucketRule {
 
 export interface Credential {
   id: string;
+  owner_id?: string;
   name: string;
   access_key: string;
   secret_key: string;
@@ -71,6 +99,37 @@ export interface Credential {
   last_used_at: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface AdminChannel extends Channel {
+  owner_username: string;
+  owner_display_name: string;
+}
+
+export interface AdminMount extends Mount {
+  channel_name: string;
+  owner_username: string;
+  owner_display_name: string;
+}
+
+export interface AdminCredential {
+  id: string;
+  owner_id: string;
+  owner_username: string;
+  owner_display_name: string;
+  name: string;
+  access_key: string;
+  protocols: string[];
+  permissions: BucketRule[];
+  enabled: boolean;
+  last_used_at?: string;
+  created_at: string;
+}
+
+export interface AdminResources {
+  channels: AdminChannel[];
+  mounts: AdminMount[];
+  credentials: AdminCredential[];
 }
 
 export interface EntryMeta {
@@ -148,10 +207,24 @@ export interface Overview {
   };
 }
 
+export interface AdminOverview extends Omit<Overview, 'counts'> {
+  allow_registration: boolean;
+  counts: {
+    users: number;
+    enabled_users: number;
+    admins: number;
+    channels: number;
+    healthy_channels: number;
+    mounts: number;
+    credentials: number;
+  };
+}
+
 export interface SettingsData {
   s3_region: string;
   s3_base_domains: string[];
   cors_allowed_origins: string[];
+  allow_registration: boolean;
   s3_listen: string;
   webdav_listen: string;
   sftp_listen: string;
@@ -188,19 +261,26 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  me: () => req<{ username: string; version: string }>('/api/v1/auth/me'),
+  authConfig: () => req<{ allow_registration: boolean }>('/api/v1/auth/config'),
+  me: () => req<AuthUser>('/api/v1/auth/me'),
   login: (username: string, password: string) =>
-    req<{ username: string; token: string }>('/api/v1/auth/login', {
+    req<AuthUser & { token: string }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
+    }),
+  register: (payload: { username: string; display_name?: string; password: string }) =>
+    req<AuthUser & { token: string }>('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   logout: () => req('/api/v1/auth/logout', { method: 'POST' }),
   updateProfile: (payload: {
     current_password: string;
     new_username?: string;
+    display_name?: string;
     new_password?: string;
   }) =>
-    req<{ username: string; token: string }>('/api/v1/auth/profile', {
+    req<AuthUser & { token: string }>('/api/v1/auth/profile', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
@@ -309,13 +389,49 @@ export const api = {
     s3_region: string;
     s3_base_domains: string[];
     cors_allowed_origins: string[];
+    allow_registration?: boolean;
   }) => req<SettingsData>('/api/v1/settings', { method: 'PUT', body: JSON.stringify(s) }),
 
-  audit: (protocol = '', bucket = '', page = 1, pageSize = 20) =>
+  audit: (protocol = '', bucket = '', page = 1, pageSize = 20, scope = 'mine') =>
     req<AuditLogPage>(
-      `/api/v1/audit?protocol=${encodeURIComponent(protocol)}&bucket=${encodeURIComponent(bucket)}&page=${page}&page_size=${pageSize}`
+      `/api/v1/audit?protocol=${encodeURIComponent(protocol)}&bucket=${encodeURIComponent(bucket)}&page=${page}&page_size=${pageSize}&scope=${encodeURIComponent(scope)}`
     ),
   clearAudit: () => req('/api/v1/audit', { method: 'DELETE' }),
+
+  // Dedicated Admin Panel APIs
+  adminOverview: () => req<AdminOverview>('/api/v1/admin/overview'),
+  adminUsers: () => req<UserWithCounts[]>('/api/v1/admin/users'),
+  adminCreateUser: (payload: {
+    username: string;
+    display_name?: string;
+    password: string;
+    role: 'admin' | 'user';
+    enabled: boolean;
+  }) => req<UserWithCounts>('/api/v1/admin/users', { method: 'POST', body: JSON.stringify(payload) }),
+  adminUpdateUser: (
+    id: string,
+    payload: {
+      username: string;
+      display_name?: string;
+      password?: string;
+      role: 'admin' | 'user';
+      enabled: boolean;
+    }
+  ) =>
+    req<UserWithCounts>(`/api/v1/admin/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteUser: (id: string, cascade = false) =>
+    req(`/api/v1/admin/users/${id}${cascade ? '?cascade=true' : ''}`, { method: 'DELETE' }),
+  adminResources: () => req<AdminResources>('/api/v1/admin/resources'),
+  adminDeleteChannel: (id: string) => req(`/api/v1/admin/channels/${id}`, { method: 'DELETE' }),
+  adminDeleteMount: (id: string) => req(`/api/v1/admin/mounts/${id}`, { method: 'DELETE' }),
+  adminDeleteCredential: (id: string) => req(`/api/v1/admin/credentials/${id}`, { method: 'DELETE' }),
+  adminAudit: (protocol = '', bucket = '', principal = '', page = 1, pageSize = 20) =>
+    req<AuditLogPage>(
+      `/api/v1/admin/audit?protocol=${encodeURIComponent(protocol)}&bucket=${encodeURIComponent(bucket)}&principal=${encodeURIComponent(principal)}&page=${page}&page_size=${pageSize}`
+    ),
 };
 
 export function formatBytes(bytes: number): string {

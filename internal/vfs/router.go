@@ -92,6 +92,9 @@ func (r *Router) Resolve(ctx context.Context, principal *Principal, bucket, key 
 	if !m.Enabled {
 		return nil, ErrNoSuchBucket
 	}
+	if principal != nil && !principal.CanAccessMount(m) {
+		return nil, ErrForbidden
+	}
 	if write && m.ReadOnly {
 		return nil, ErrReadOnlyMount
 	}

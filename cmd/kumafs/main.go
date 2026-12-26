@@ -279,16 +279,24 @@ func bootstrap(ctx context.Context, cfg *config.Config, st *store.Store, logger 
 		return err
 	}
 
+	ownerID := ""
+	if adm, err := st.GetAdminUser(ctx, cfg.AdminUser); err == nil && adm != nil {
+		ownerID = adm.ID
+	} else if pid, err := st.GetPrimaryAdminID(ctx); err == nil {
+		ownerID = pid
+	}
+
 	localDir := cfg.DefaultStorageDir()
 	_ = os.MkdirAll(localDir, 0o755)
 	ch := &store.Channel{
-		ID:       uuid.NewString(),
-		Name:     "local-default",
-		Provider: "local",
-		RootPath: localDir,
-		Config:   map[string]string{},
-		Enabled:  true,
-		Status:   "healthy",
+		ID:        uuid.NewString(),
+		OwnerID:   ownerID,
+		Name:      "local-default",
+		Provider:  "local",
+		RootPath:  localDir,
+		Config:    map[string]string{},
+		Enabled:   true,
+		Status:    "healthy",
 		StatusMsg: "bootstrapped local storage",
 	}
 	if err := st.CreateChannel(ctx, ch); err != nil {
@@ -296,6 +304,7 @@ func bootstrap(ctx context.Context, cfg *config.Config, st *store.Store, logger 
 	}
 	m := &store.Mount{
 		ID:          uuid.NewString(),
+		OwnerID:     ownerID,
 		Bucket:      "default",
 		ChannelID:   ch.ID,
 		SubPath:     "",
@@ -311,6 +320,7 @@ func bootstrap(ctx context.Context, cfg *config.Config, st *store.Store, logger 
 	ak, sk := adminapi.GenerateAKSK()
 	cred := &store.Credential{
 		ID:          uuid.NewString(),
+		OwnerID:     ownerID,
 		Name:        "默认全协议凭证",
 		AccessKey:   ak,
 		SecretKey:   sk,

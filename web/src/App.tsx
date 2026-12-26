@@ -6,6 +6,7 @@ import {
   Button,
   Card,
   CardContent,
+  Chip,
   CircularProgress,
   Container,
   CssBaseline,
@@ -19,11 +20,14 @@ import {
   Stack,
   TextField,
   ThemeProvider,
+  ToggleButton,
+  ToggleButtonGroup,
   Toolbar,
   Tooltip,
   Typography,
   useMediaQuery,
 } from '@mui/material';
+import { alpha } from '@mui/material/styles';
 import DashboardRoundedIcon from '@mui/icons-material/DashboardRounded';
 import StorageRoundedIcon from '@mui/icons-material/StorageRounded';
 import FolderSpecialRoundedIcon from '@mui/icons-material/FolderSpecialRounded';
@@ -34,8 +38,14 @@ import DarkModeRoundedIcon from '@mui/icons-material/DarkModeRounded';
 import LightModeRoundedIcon from '@mui/icons-material/LightModeRounded';
 import LogoutRoundedIcon from '@mui/icons-material/LogoutRounded';
 import MenuRoundedIcon from '@mui/icons-material/MenuRounded';
+import WorkspacesRoundedIcon from '@mui/icons-material/WorkspacesRounded';
+import AdminPanelSettingsRoundedIcon from '@mui/icons-material/AdminPanelSettingsRounded';
+import GroupRoundedIcon from '@mui/icons-material/GroupRounded';
+import Inventory2RoundedIcon from '@mui/icons-material/Inventory2Rounded';
+import TuneRoundedIcon from '@mui/icons-material/TuneRounded';
+import InsightsRoundedIcon from '@mui/icons-material/InsightsRounded';
 
-import { api } from './api';
+import { api, AuthUser } from './api';
 import { createExpressiveTheme } from './theme';
 import KumaLogo from './components/KumaLogo';
 import Dashboard from './pages/Dashboard';
@@ -44,18 +54,31 @@ import Mounts from './pages/Mounts';
 import Credentials from './pages/Credentials';
 import Explorer from './pages/Explorer';
 import SettingsAndAudit from './pages/SettingsAndAudit';
+import AdminOverview from './pages/AdminOverview';
+import AdminUsers from './pages/AdminUsers';
+import AdminResources from './pages/AdminResources';
+import AdminSettingsAndAudit from './pages/AdminSettingsAndAudit';
 
-const DRAWER_WIDTH = 248;
+const DRAWER_WIDTH = 252;
 
-type PageKey = 'dashboard' | 'channels' | 'mounts' | 'credentials' | 'explorer' | 'settings';
+type PanelMode = 'user' | 'admin';
+type UserPageKey = 'dashboard' | 'channels' | 'mounts' | 'credentials' | 'explorer' | 'settings';
+type AdminPageKey = 'admin-overview' | 'admin-users' | 'admin-resources' | 'admin-settings';
 
-const NAV_ITEMS: { key: PageKey; label: string; icon: JSX.Element }[] = [
+const USER_NAV_ITEMS: { key: UserPageKey; label: string; icon: JSX.Element }[] = [
   { key: 'dashboard', label: '总览监控', icon: <DashboardRoundedIcon /> },
   { key: 'channels', label: '存储通道', icon: <StorageRoundedIcon /> },
   { key: 'mounts', label: '虚拟挂载', icon: <FolderSpecialRoundedIcon /> },
   { key: 'credentials', label: '访问凭证', icon: <KeyRoundedIcon /> },
   { key: 'explorer', label: '文件浏览', icon: <FolderOpenRoundedIcon /> },
-  { key: 'settings', label: '设置与审计', icon: <SettingsRoundedIcon /> },
+  { key: 'settings', label: '账号与审计', icon: <SettingsRoundedIcon /> },
+];
+
+const ADMIN_NAV_ITEMS: { key: AdminPageKey; label: string; icon: JSX.Element }[] = [
+  { key: 'admin-overview', label: '全局概览', icon: <InsightsRoundedIcon /> },
+  { key: 'admin-users', label: '账号管理', icon: <GroupRoundedIcon /> },
+  { key: 'admin-resources', label: '全站资源', icon: <Inventory2RoundedIcon /> },
+  { key: 'admin-settings', label: '系统设置与审计', icon: <TuneRoundedIcon /> },
 ];
 
 export default function App() {
@@ -67,11 +90,20 @@ export default function App() {
   const theme = useMemo(() => createExpressiveTheme(mode), [mode]);
 
   const [checking, setChecking] = useState(true);
-  const [user, setUser] = useState<string | null>(null);
-  const [page, setPage] = useState<PageKey>('dashboard');
+  const [allowRegistration, setAllowRegistration] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [panelMode, setPanelMode] = useState<PanelMode>(() => {
+    const saved = localStorage.getItem('kumafs_panel_mode');
+    return saved === 'admin' ? 'admin' : 'user';
+  });
+  const [userPage, setUserPage] = useState<UserPageKey>('dashboard');
+  const [adminPage, setAdminPage] = useState<AdminPageKey>('admin-overview');
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const [loginUser, setLoginUser] = useState('admin');
+  const [loginDisplayName, setLoginDisplayName] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
@@ -82,11 +114,34 @@ export default function App() {
   };
 
   useEffect(() => {
-    api.me()
-      .then((res) => setUser(res.username))
-      .catch(() => setUser(null))
+    Promise.allSettled([api.authConfig(), api.me()])
+      .then(([cfgRes, meRes]) => {
+        if (cfgRes.status === 'fulfilled') {
+          setAllowRegistration(Boolean(cfgRes.value.allow_registration));
+        }
+        if (meRes.status === 'fulfilled') {
+          setUser(meRes.value);
+          if (meRes.value.role !== 'admin') {
+            setPanelMode('user');
+          }
+        } else {
+          setUser(null);
+        }
+      })
       .finally(() => setChecking(false));
   }, []);
+
+  const isAdmin = user?.role === 'admin';
+  const effectivePanel: PanelMode = isAdmin ? panelMode : 'user';
+
+  const switchPanel = (next: PanelMode, targetAdminPage?: AdminPageKey) => {
+    if (!isAdmin && next === 'admin') return;
+    setPanelMode(next);
+    localStorage.setItem('kumafs_panel_mode', next);
+    if (next === 'admin' && targetAdminPage) {
+      setAdminPage(targetAdminPage);
+    }
+  };
 
   const toggleTheme = () => {
     const next = mode === 'dark' ? 'light' : 'dark';
@@ -94,14 +149,32 @@ export default function App() {
     localStorage.setItem('kumafs_theme', next);
   };
 
-  const handleLogin = async (e: FormEvent) => {
+  const handleAuthSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setLoginErr('');
     setLoggingIn(true);
     try {
-      const res = await api.login(loginUser, loginPass);
-      setUser(res.username);
+      const res =
+        authMode === 'register'
+          ? await api.register({
+              username: loginUser.trim(),
+              display_name: loginDisplayName.trim(),
+              password: loginPass,
+            })
+          : await api.login(loginUser, loginPass);
+      setUser({
+        id: res.id,
+        username: res.username,
+        display_name: res.display_name,
+        role: res.role,
+      });
+      if (res.role !== 'admin') {
+        setPanelMode('user');
+        localStorage.setItem('kumafs_panel_mode', 'user');
+      }
+      setUserPage('dashboard');
       setLoginPass('');
+      setLoginDisplayName('');
     } catch (err: any) {
       setLoginErr(err.message);
     } finally {
@@ -112,31 +185,87 @@ export default function App() {
   const handleLogout = async () => {
     await api.logout();
     setUser(null);
+    setAuthMode('login');
   };
+
+  const currentNav = effectivePanel === 'admin' ? ADMIN_NAV_ITEMS : USER_NAV_ITEMS;
+  const activeKey = effectivePanel === 'admin' ? adminPage : userPage;
 
   const drawerContent = (
     <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', px: 2, py: 2.5 }}>
-      <Stack direction="row" spacing={1.5} alignItems="center" sx={{ px: 1.25, pt: 1, pb: 2.5 }}>
+      <Stack direction="row" spacing={1.5} alignItems="center" sx={{ px: 1.25, pt: 1, pb: isAdmin ? 1.75 : 2.5 }}>
         <KumaLogo size={38} />
         <Typography variant="h6" sx={{ fontWeight: 700, fontSize: '1.15rem', letterSpacing: '-0.02em' }}>
           KumaFS
         </Typography>
       </Stack>
 
+      {isAdmin && (
+        <ToggleButtonGroup
+          exclusive
+          fullWidth
+          size="small"
+          value={effectivePanel}
+          onChange={(_, val) => {
+            if (val === 'user' || val === 'admin') {
+              switchPanel(val);
+            }
+          }}
+          sx={{
+            mb: 2,
+            p: 0.5,
+            borderRadius: 9999,
+            bgcolor: theme.palette.md3.surfaceContainerHighest,
+            '& .MuiToggleButton-root': {
+              border: 'none',
+              borderRadius: '9999px !important',
+              py: 0.65,
+              px: 1,
+              gap: 0.5,
+              fontSize: '0.78rem',
+              fontWeight: 600,
+              color: theme.palette.md3.onSurfaceVariant,
+              textTransform: 'none',
+              transition: 'all 220ms cubic-bezier(0.34, 1.36, 0.64, 1)',
+              '&.Mui-selected': {
+                bgcolor: effectivePanel === 'admin' ? theme.palette.md3.tertiaryContainer : theme.palette.md3.primaryContainer,
+                color: effectivePanel === 'admin' ? theme.palette.md3.onTertiaryContainer : theme.palette.md3.onPrimaryContainer,
+                '&:hover': {
+                  bgcolor: effectivePanel === 'admin' ? theme.palette.md3.tertiaryContainer : theme.palette.md3.primaryContainer,
+                },
+              },
+            },
+          }}
+        >
+          <ToggleButton value="user">
+            <WorkspacesRoundedIcon sx={{ fontSize: 16 }} />
+            用户面板
+          </ToggleButton>
+          <ToggleButton value="admin">
+            <AdminPanelSettingsRoundedIcon sx={{ fontSize: 16 }} />
+            管理后台
+          </ToggleButton>
+        </ToggleButtonGroup>
+      )}
+
       <List sx={{ flexGrow: 1, p: 0 }}>
-        {NAV_ITEMS.map((item) => (
+        {currentNav.map((item) => (
           <ListItemButton
             key={item.key}
-            selected={page === item.key}
+            selected={activeKey === item.key}
             onClick={() => {
-              setPage(item.key);
+              if (effectivePanel === 'admin') {
+                setAdminPage(item.key as AdminPageKey);
+              } else {
+                setUserPage(item.key as UserPageKey);
+              }
               setMobileOpen(false);
             }}
           >
             <ListItemIcon sx={{ minWidth: 38 }}>{item.icon}</ListItemIcon>
             <ListItemText
               primary={item.label}
-              primaryTypographyProps={{ fontWeight: page === item.key ? 600 : 500, fontSize: '0.925rem' }}
+              primaryTypographyProps={{ fontWeight: activeKey === item.key ? 600 : 500, fontSize: '0.925rem' }}
             />
           </ListItemButton>
         ))}
@@ -146,12 +275,26 @@ export default function App() {
         direction="row"
         justifyContent="space-between"
         alignItems="center"
-        sx={{ px: 1.25, pt: 1.5, borderTop: `1px solid ${theme.palette.md3.outlineVariant}` }}
+        spacing={1}
+        sx={{ px: 1, pt: 1.5, borderTop: `1px solid ${alpha(theme.palette.md3.outlineVariant, 0.7)}` }}
       >
-        <Typography variant="body2" color="text.secondary" fontWeight={500} noWrap>
-          {user}
-        </Typography>
-        <Stack direction="row" spacing={0.25}>
+        <Stack direction="row" spacing={0.75} alignItems="center" sx={{ minWidth: 0 }}>
+          <Typography variant="body2" color="text.secondary" fontWeight={600} noWrap>
+            {user?.display_name || user?.username}
+          </Typography>
+          <Chip
+            size="small"
+            label={isAdmin ? '管理员' : '用户'}
+            sx={{
+              height: 20,
+              fontSize: 10.5,
+              flexShrink: 0,
+              bgcolor: isAdmin ? theme.palette.md3.tertiaryContainer : theme.palette.md3.secondaryContainer,
+              color: isAdmin ? theme.palette.md3.onTertiaryContainer : theme.palette.md3.onSecondaryContainer,
+            }}
+          />
+        </Stack>
+        <Stack direction="row" spacing={0.25} sx={{ flexShrink: 0 }}>
           <Tooltip title={mode === 'dark' ? '浅色模式' : '深色模式'}>
             <IconButton size="small" onClick={toggleTheme}>
               {mode === 'dark' ? <LightModeRoundedIcon fontSize="small" /> : <DarkModeRoundedIcon fontSize="small" />}
@@ -196,9 +339,9 @@ export default function App() {
             bgcolor: theme.palette.md3.surface,
           }}
         >
-          <Card className="md3-page" sx={{ width: '100%', maxWidth: 400, p: 1 }}>
+          <Card className="md3-page md3-card-hover" sx={{ width: '100%', maxWidth: 400, p: 1 }}>
             <CardContent sx={{ p: 3.5 }}>
-              <Stack spacing={2.5} component="form" onSubmit={handleLogin}>
+              <Stack spacing={2.5} component="form" onSubmit={handleAuthSubmit}>
                 <Stack direction="row" justifyContent="space-between" alignItems="center">
                   <Stack direction="row" spacing={1.5} alignItems="center">
                     <KumaLogo size={44} />
@@ -211,30 +354,77 @@ export default function App() {
                   </IconButton>
                 </Stack>
 
+                {allowRegistration && (
+                  <ToggleButtonGroup
+                    exclusive
+                    fullWidth
+                    size="small"
+                    value={authMode}
+                    onChange={(_, val) => {
+                      if (val === 'login' || val === 'register') {
+                        setAuthMode(val);
+                        setLoginErr('');
+                        if (val === 'register' && loginUser === 'admin') {
+                          setLoginUser('');
+                        }
+                      }
+                    }}
+                    sx={{
+                      p: 0.4,
+                      borderRadius: 9999,
+                      bgcolor: theme.palette.md3.surfaceContainerHighest,
+                      '& .MuiToggleButton-root': {
+                        border: 'none',
+                        borderRadius: '9999px !important',
+                        fontWeight: 600,
+                        textTransform: 'none',
+                        '&.Mui-selected': {
+                          bgcolor: theme.palette.md3.primaryContainer,
+                          color: theme.palette.md3.onPrimaryContainer,
+                        },
+                      },
+                    }}
+                  >
+                    <ToggleButton value="login">登录</ToggleButton>
+                    <ToggleButton value="register">注册账号</ToggleButton>
+                  </ToggleButtonGroup>
+                )}
+
                 {loginErr && <Alert severity="error" sx={{ borderRadius: 3 }}>{loginErr}</Alert>}
 
                 <TextField
                   fullWidth
                   size="small"
-                  label="管理员用户名"
+                  label="用户名"
                   value={loginUser}
                   onChange={(e) => setLoginUser(e.target.value)}
                 />
+                {authMode === 'register' && (
+                  <TextField
+                    fullWidth
+                    size="small"
+                    label="显示名称（可选）"
+                    value={loginDisplayName}
+                    onChange={(e) => setLoginDisplayName(e.target.value)}
+                  />
+                )}
                 <TextField
                   fullWidth
                   size="small"
-                  label="密码"
+                  label={authMode === 'register' ? '密码（至少 6 位）' : '密码'}
                   type="password"
                   value={loginPass}
                   onChange={(e) => setLoginPass(e.target.value)}
                   autoFocus
                 />
                 <Button fullWidth type="submit" variant="contained" size="large" disabled={loggingIn}>
-                  {loggingIn ? <CircularProgress size={20} color="inherit" /> : '登录'}
+                  {loggingIn ? <CircularProgress size={20} color="inherit" /> : authMode === 'register' ? '注册并登录' : '登录'}
                 </Button>
-                <Typography variant="caption" color="text.secondary" textAlign="center">
-                  默认初始账密：admin / kumafs123
-                </Typography>
+                {authMode === 'login' && (
+                  <Typography variant="caption" color="text.secondary" textAlign="center">
+                    默认初始账密：admin / kumafs123
+                  </Typography>
+                )}
               </Stack>
             </CardContent>
           </Card>
@@ -305,18 +495,35 @@ export default function App() {
               minWidth: 0,
             }}
           >
-            <Container maxWidth="xl" disableGutters key={page} className="md3-page">
-              {page === 'dashboard' && <Dashboard />}
-              {page === 'channels' && <Channels notify={notify} />}
-              {page === 'mounts' && <Mounts notify={notify} />}
-              {page === 'credentials' && <Credentials notify={notify} />}
-              {page === 'explorer' && <Explorer notify={notify} />}
-              {page === 'settings' && (
-                <SettingsAndAudit
-                  notify={notify}
-                  currentUser={user}
-                  onUserRenamed={(newName) => setUser(newName)}
-                />
+            <Container
+              maxWidth="xl"
+              disableGutters
+              key={`${effectivePanel}-${activeKey}`}
+              className="md3-page"
+            >
+              {effectivePanel === 'admin' ? (
+                <>
+                  {adminPage === 'admin-overview' && <AdminOverview />}
+                  {adminPage === 'admin-users' && <AdminUsers notify={notify} currentUser={user} />}
+                  {adminPage === 'admin-resources' && <AdminResources notify={notify} />}
+                  {adminPage === 'admin-settings' && <AdminSettingsAndAudit notify={notify} />}
+                </>
+              ) : (
+                <>
+                  {userPage === 'dashboard' && <Dashboard />}
+                  {userPage === 'channels' && <Channels notify={notify} />}
+                  {userPage === 'mounts' && <Mounts notify={notify} />}
+                  {userPage === 'credentials' && <Credentials notify={notify} />}
+                  {userPage === 'explorer' && <Explorer notify={notify} />}
+                  {userPage === 'settings' && (
+                    <SettingsAndAudit
+                      notify={notify}
+                      user={user}
+                      onUserUpdated={(updated) => setUser(updated)}
+                      onSwitchToAdmin={isAdmin ? () => switchPanel('admin', 'admin-settings') : undefined}
+                    />
+                  )}
+                </>
               )}
             </Container>
           </Box>

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,6 +24,7 @@ var (
 // Channel represents a configured backend storage provider (backed by rclone).
 type Channel struct {
 	ID        string            `json:"id"`
+	OwnerID   string            `json:"owner_id"`
 	Name      string            `json:"name"`
 	Provider  string            `json:"provider"`
 	RootPath  string            `json:"root_path"`
@@ -37,6 +39,7 @@ type Channel struct {
 // Mount binds a virtual bucket name (S3 / WebDAV / SFTP) to a Channel + sub-path.
 type Mount struct {
 	ID          string    `json:"id"`
+	OwnerID     string    `json:"owner_id"`
 	Bucket      string    `json:"bucket"`
 	ChannelID   string    `json:"channel_id"`
 	SubPath     string    `json:"sub_path"`
@@ -58,6 +61,7 @@ type BucketRule struct {
 // Credential represents a multi-protocol API/user credential.
 type Credential struct {
 	ID            string       `json:"id"`
+	OwnerID       string       `json:"owner_id"`
 	Name          string       `json:"name"`
 	AccessKey     string       `json:"access_key"`
 	SecretKey     string       `json:"secret_key"`
@@ -111,10 +115,15 @@ type AuditLog struct {
 	ErrorMsg    string    `json:"error_msg,omitempty"`
 }
 
-// AdminUser stores a bcrypt-hashed console administrator account.
+// AdminUser stores a bcrypt-hashed console account (role: "admin" | "user").
 type AdminUser struct {
+	ID           string    `json:"id"`
 	Username     string    `json:"username"`
+	DisplayName  string    `json:"display_name"`
 	PasswordHash string    `json:"-"`
+	Role         string    `json:"role"` // "admin" | "user"
+	Enabled      bool      `json:"enabled"`
+	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
@@ -198,10 +207,16 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) migrate() error {
+	var err error
 	if s.driver == "mysql" {
-		return s.migrateMySQL()
+		err = s.migrateMySQL()
+	} else {
+		err = s.migrateSQLite()
 	}
-	return s.migrateSQLite()
+	if err != nil {
+		return err
+	}
+	return s.migrateMultiAccount()
 }
 
 func (s *Store) migrateSQLite() error {
@@ -481,31 +496,28 @@ func (s *Store) CountAdminUsers(ctx context.Context) (int, error) {
 }
 
 func (s *Store) GetAdminUser(ctx context.Context, username string) (*AdminUser, error) {
-	var u AdminUser
-	var updated int64
-	err := s.db.QueryRowContext(ctx, `SELECT username, password_hash, updated_at FROM admin_users WHERE username = ?`, username).
-		Scan(&u.Username, &u.PasswordHash, &updated)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	u.UpdatedAt = time.Unix(updated, 0).UTC()
-	return &u, nil
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, username, display_name, password_hash, role, enabled, created_at, updated_at
+		FROM admin_users WHERE username = ?`, username)
+	return scanAdminUser(row)
 }
 
 func (s *Store) UpsertAdminUser(ctx context.Context, username, passwordHash string) error {
 	now := time.Now().Unix()
+	newID := uuid.NewString()
 	if s.driver == "mysql" {
-		_, err := s.db.ExecContext(ctx,
-			`INSERT INTO admin_users (username, password_hash, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE password_hash = VALUES(password_hash), updated_at = VALUES(updated_at)`,
-			username, passwordHash, now)
+		_, err := s.db.ExecContext(ctx, `
+			INSERT INTO admin_users (id, username, display_name, password_hash, role, enabled, created_at, updated_at)
+			VALUES (?, ?, '', ?, 'admin', 1, ?, ?)
+			ON DUPLICATE KEY UPDATE password_hash = VALUES(password_hash), role = 'admin', enabled = 1, updated_at = VALUES(updated_at)`,
+			newID, username, passwordHash, now, now)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO admin_users (username, password_hash, updated_at) VALUES (?, ?, ?) ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, updated_at = excluded.updated_at`,
-		username, passwordHash, now)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO admin_users (id, username, display_name, password_hash, role, enabled, created_at, updated_at)
+		VALUES (?, ?, '', ?, 'admin', 1, ?, ?)
+		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, role = 'admin', enabled = 1, updated_at = excluded.updated_at`,
+		newID, username, passwordHash, now, now)
 	return err
 }
 
@@ -571,9 +583,9 @@ func (s *Store) CreateChannel(ctx context.Context, ch *Channel) error {
 		ch.Status = "unknown"
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO channels (id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ch.ID, ch.Name, ch.Provider, ch.RootPath, string(cfgJSON), boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, now)
+		INSERT INTO channels (id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ch.ID, ch.OwnerID, ch.Name, ch.Provider, ch.RootPath, string(cfgJSON), boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, now)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: channel name %q already exists", ErrConflict, ch.Name)
 	}
@@ -594,9 +606,9 @@ func (s *Store) UpdateChannel(ctx context.Context, ch *Channel) error {
 		return err
 	}
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE channels SET name = ?, provider = ?, root_path = ?, config_json = ?, enabled = ?, status = ?, status_msg = ?, updated_at = ?
+		UPDATE channels SET owner_id = ?, name = ?, provider = ?, root_path = ?, config_json = ?, enabled = ?, status = ?, status_msg = ?, updated_at = ?
 		WHERE id = ?`,
-		ch.Name, ch.Provider, ch.RootPath, string(cfgJSON), boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, ch.ID)
+		ch.OwnerID, ch.Name, ch.Provider, ch.RootPath, string(cfgJSON), boolToInt(ch.Enabled), ch.Status, ch.StatusMsg, now, ch.ID)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: channel name %q already exists", ErrConflict, ch.Name)
 	}
@@ -655,22 +667,41 @@ func (s *Store) DeleteChannel(ctx context.Context, id string) error {
 
 func (s *Store) GetChannel(ctx context.Context, id string) (*Channel, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
+		SELECT id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
 		FROM channels WHERE id = ?`, id)
 	return scanChannel(row)
 }
 
 func (s *Store) GetChannelByName(ctx context.Context, name string) (*Channel, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
+		SELECT id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
 		FROM channels WHERE name = ?`, name)
 	return scanChannel(row)
 }
 
 func (s *Store) ListChannels(ctx context.Context) ([]*Channel, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
+		SELECT id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
 		FROM channels ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Channel
+	for rows.Next() {
+		ch, err := scanChannel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ch)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListChannelsByOwner(ctx context.Context, ownerID string) ([]*Channel, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, owner_id, name, provider, root_path, config_json, enabled, status, status_msg, created_at, updated_at
+		FROM channels WHERE owner_id = ? ORDER BY created_at ASC`, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -697,7 +728,7 @@ func scanChannel(row rowScanner) (*Channel, error) {
 	var cfgJSON string
 	var enabled int
 	var created, updated int64
-	if err := row.Scan(&ch.ID, &ch.Name, &ch.Provider, &ch.RootPath, &cfgJSON, &enabled, &ch.Status, &ch.StatusMsg, &created, &updated); err != nil {
+	if err := row.Scan(&ch.ID, &ch.OwnerID, &ch.Name, &ch.Provider, &ch.RootPath, &cfgJSON, &enabled, &ch.Status, &ch.StatusMsg, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -719,9 +750,9 @@ func (s *Store) CreateMount(ctx context.Context, m *Mount) error {
 	now := time.Now().Unix()
 	m.Bucket = strings.ToLower(strings.TrimSpace(m.Bucket))
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO mounts (id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.Bucket, m.ChannelID, m.SubPath, boolToInt(m.ReadOnly), boolToInt(m.AutoCreate), boolToInt(m.Enabled), m.Description, now, now)
+		INSERT INTO mounts (id, owner_id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.OwnerID, m.Bucket, m.ChannelID, m.SubPath, boolToInt(m.ReadOnly), boolToInt(m.AutoCreate), boolToInt(m.Enabled), m.Description, now, now)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: bucket %q already exists", ErrConflict, m.Bucket)
 	}
@@ -736,9 +767,9 @@ func (s *Store) UpdateMount(ctx context.Context, m *Mount) error {
 	now := time.Now().Unix()
 	m.Bucket = strings.ToLower(strings.TrimSpace(m.Bucket))
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE mounts SET bucket = ?, channel_id = ?, sub_path = ?, read_only = ?, auto_create = ?, enabled = ?, description = ?, updated_at = ?
+		UPDATE mounts SET owner_id = ?, bucket = ?, channel_id = ?, sub_path = ?, read_only = ?, auto_create = ?, enabled = ?, description = ?, updated_at = ?
 		WHERE id = ?`,
-		m.Bucket, m.ChannelID, m.SubPath, boolToInt(m.ReadOnly), boolToInt(m.AutoCreate), boolToInt(m.Enabled), m.Description, now, m.ID)
+		m.OwnerID, m.Bucket, m.ChannelID, m.SubPath, boolToInt(m.ReadOnly), boolToInt(m.AutoCreate), boolToInt(m.Enabled), m.Description, now, m.ID)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: bucket %q already exists", ErrConflict, m.Bucket)
 	}
@@ -765,22 +796,41 @@ func (s *Store) DeleteMount(ctx context.Context, id string) error {
 
 func (s *Store) GetMount(ctx context.Context, id string) (*Mount, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at
+		SELECT id, owner_id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at
 		FROM mounts WHERE id = ?`, id)
 	return scanMount(row)
 }
 
 func (s *Store) GetMountByBucket(ctx context.Context, bucket string) (*Mount, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at
+		SELECT id, owner_id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at
 		FROM mounts WHERE LOWER(bucket) = LOWER(?)`, bucket)
 	return scanMount(row)
 }
 
 func (s *Store) ListMounts(ctx context.Context) ([]*Mount, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at
+		SELECT id, owner_id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at
 		FROM mounts ORDER BY bucket ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Mount
+	for rows.Next() {
+		m, err := scanMount(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListMountsByOwner(ctx context.Context, ownerID string) ([]*Mount, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, owner_id, bucket, channel_id, sub_path, read_only, auto_create, enabled, description, created_at, updated_at
+		FROM mounts WHERE owner_id = ? ORDER BY bucket ASC`, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -800,7 +850,7 @@ func scanMount(row rowScanner) (*Mount, error) {
 	var m Mount
 	var ro, ac, en int
 	var created, updated int64
-	if err := row.Scan(&m.ID, &m.Bucket, &m.ChannelID, &m.SubPath, &ro, &ac, &en, &m.Description, &created, &updated); err != nil {
+	if err := row.Scan(&m.ID, &m.OwnerID, &m.Bucket, &m.ChannelID, &m.SubPath, &ro, &ac, &en, &m.Description, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -833,9 +883,9 @@ func (s *Store) CreateCredential(ctx context.Context, c *Credential) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO credentials (id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		c.ID, c.Name, c.AccessKey, c.SecretKey, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, now)
+		INSERT INTO credentials (id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+		c.ID, c.OwnerID, c.Name, c.AccessKey, c.SecretKey, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, now)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: access_key %q already exists", ErrConflict, c.AccessKey)
 	}
@@ -863,9 +913,9 @@ func (s *Store) UpdateCredential(ctx context.Context, c *Credential) error {
 		return err
 	}
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE credentials SET name = ?, access_key = ?, secret_key = ?, protocols_json = ?, permissions_json = ?, ssh_public_keys = ?, enabled = ?, updated_at = ?
+		UPDATE credentials SET owner_id = ?, name = ?, access_key = ?, secret_key = ?, protocols_json = ?, permissions_json = ?, ssh_public_keys = ?, enabled = ?, updated_at = ?
 		WHERE id = ?`,
-		c.Name, c.AccessKey, c.SecretKey, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, c.ID)
+		c.OwnerID, c.Name, c.AccessKey, c.SecretKey, string(protoJSON), string(permJSON), c.SSHPublicKeys, boolToInt(c.Enabled), now, c.ID)
 	if isUniqueErr(err) {
 		return fmt.Errorf("%w: access_key %q already exists", ErrConflict, c.AccessKey)
 	}
@@ -896,22 +946,41 @@ func (s *Store) DeleteCredential(ctx context.Context, id string) error {
 
 func (s *Store) GetCredential(ctx context.Context, id string) (*Credential, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
+		SELECT id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
 		FROM credentials WHERE id = ?`, id)
 	return scanCredential(row)
 }
 
 func (s *Store) GetCredentialByAccessKey(ctx context.Context, accessKey string) (*Credential, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
+		SELECT id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
 		FROM credentials WHERE access_key = ?`, accessKey)
 	return scanCredential(row)
 }
 
 func (s *Store) ListCredentials(ctx context.Context) ([]*Credential, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
+		SELECT id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
 		FROM credentials ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Credential
+	for rows.Next() {
+		c, err := scanCredential(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListCredentialsByOwner(ctx context.Context, ownerID string) ([]*Credential, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, owner_id, name, access_key, secret_key, protocols_json, permissions_json, ssh_public_keys, enabled, last_used_at, created_at, updated_at
+		FROM credentials WHERE owner_id = ? ORDER BY created_at ASC`, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -932,7 +1001,7 @@ func scanCredential(row rowScanner) (*Credential, error) {
 	var protoJSON, permJSON string
 	var enabled int
 	var lastUsed, created, updated int64
-	if err := row.Scan(&c.ID, &c.Name, &c.AccessKey, &c.SecretKey, &protoJSON, &permJSON, &c.SSHPublicKeys, &enabled, &lastUsed, &created, &updated); err != nil {
+	if err := row.Scan(&c.ID, &c.OwnerID, &c.Name, &c.AccessKey, &c.SecretKey, &protoJSON, &permJSON, &c.SSHPublicKeys, &enabled, &lastUsed, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -1225,6 +1294,10 @@ func (s *Store) ListAuditLogs(ctx context.Context, protocol, bucket string, limi
 }
 
 func (s *Store) ListAuditLogsPage(ctx context.Context, protocol, bucket string, page, pageSize int) ([]*AuditLog, int64, error) {
+	return s.ListAuditLogsPageFiltered(ctx, protocol, bucket, "", page, pageSize)
+}
+
+func (s *Store) ListAuditLogsPageFiltered(ctx context.Context, protocol, bucket, principal string, page, pageSize int) ([]*AuditLog, int64, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -1245,6 +1318,94 @@ func (s *Store) ListAuditLogsPage(ctx context.Context, protocol, bucket string, 
 		where += ` AND LOWER(bucket) = LOWER(?)`
 		filterArgs = append(filterArgs, bucket)
 	}
+	if p := strings.TrimSpace(principal); p != "" {
+		where += ` AND LOWER(principal) LIKE LOWER(?)`
+		filterArgs = append(filterArgs, "%"+p+"%")
+	}
+
+	var total int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs`+where, filterArgs...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * pageSize
+	query := `
+		SELECT id, ts, protocol, action, principal, bucket, object_key, bytes, status_code, duration_ms, remote_addr, virtual_host, error_msg
+		FROM audit_logs` + where + ` ORDER BY id DESC LIMIT ? OFFSET ?`
+	args := append(append([]any{}, filterArgs...), pageSize, offset)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out, err := scanAuditRows(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// ListAuditLogsPageForUser restricts audit logs to events initiated by the user, their credentials, or their mounted buckets.
+func (s *Store) ListAuditLogsPageForUser(ctx context.Context, username string, accessKeys, buckets []string, protocol, bucket string, page, pageSize int) ([]*AuditLog, int64, error) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+
+	principals := make([]string, 0, 1+len(accessKeys))
+	if u := strings.TrimSpace(username); u != "" {
+		principals = append(principals, u)
+	}
+	for _, ak := range accessKeys {
+		if t := strings.TrimSpace(ak); t != "" {
+			principals = append(principals, t)
+		}
+	}
+	cleanBuckets := make([]string, 0, len(buckets))
+	for _, b := range buckets {
+		if t := strings.TrimSpace(b); t != "" {
+			cleanBuckets = append(cleanBuckets, t)
+		}
+	}
+	if len(principals) == 0 && len(cleanBuckets) == 0 {
+		return []*AuditLog{}, 0, nil
+	}
+
+	where := ` WHERE 1=1`
+	var filterArgs []any
+	if protocol != "" {
+		where += ` AND LOWER(protocol) = LOWER(?)`
+		filterArgs = append(filterArgs, protocol)
+	}
+	if bucket != "" {
+		where += ` AND LOWER(bucket) = LOWER(?)`
+		filterArgs = append(filterArgs, bucket)
+	}
+
+	var scopeClauses []string
+	if len(principals) > 0 {
+		ph := make([]string, len(principals))
+		for i, p := range principals {
+			ph[i] = `LOWER(?)`
+			filterArgs = append(filterArgs, p)
+		}
+		scopeClauses = append(scopeClauses, `LOWER(principal) IN (`+strings.Join(ph, ",")+`)`)
+	}
+	if len(cleanBuckets) > 0 {
+		ph := make([]string, len(cleanBuckets))
+		for i, b := range cleanBuckets {
+			ph[i] = `LOWER(?)`
+			filterArgs = append(filterArgs, b)
+		}
+		scopeClauses = append(scopeClauses, `LOWER(bucket) IN (`+strings.Join(ph, ",")+`)`)
+	}
+	where += ` AND (` + strings.Join(scopeClauses, " OR ") + `)`
 
 	var total int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs`+where, filterArgs...).Scan(&total); err != nil {

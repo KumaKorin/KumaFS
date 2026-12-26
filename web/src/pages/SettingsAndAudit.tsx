@@ -20,28 +20,26 @@ import {
   Typography,
   useTheme,
 } from '@mui/material';
-import SaveRoundedIcon from '@mui/icons-material/SaveRounded';
+import AdminPanelSettingsRoundedIcon from '@mui/icons-material/AdminPanelSettingsRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
-import DeleteSweepRoundedIcon from '@mui/icons-material/DeleteSweepRounded';
-import { api, AuditLog, formatBytes } from '../api';
+import { api, AuditLog, AuthUser, formatBytes, SettingsData } from '../api';
 
 interface Props {
   notify: (msg: string, severity?: 'success' | 'error' | 'info') => void;
-  currentUser: string;
-  onUserRenamed: (newName: string) => void;
+  user: AuthUser;
+  onUserUpdated: (u: AuthUser) => void;
+  onSwitchToAdmin?: () => void;
 }
 
-export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }: Props) {
+export default function SettingsAndAudit({ notify, user, onUserUpdated, onSwitchToAdmin }: Props) {
   const theme = useTheme();
   const md3 = theme.palette.md3;
 
   const [loading, setLoading] = useState(true);
-  const [region, setRegion] = useState('us-east-1');
-  const [domains, setDomains] = useState<string[]>([]);
-  const [newDomain, setNewDomain] = useState('');
-  const [corsText, setCorsText] = useState('*');
+  const [info, setInfo] = useState<SettingsData | null>(null);
 
-  const [newUsername, setNewUsername] = useState(currentUser);
+  const [newUsername, setNewUsername] = useState(user.username);
+  const [displayName, setDisplayName] = useState(user.display_name || '');
   const [curPwd, setCurPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
 
@@ -53,25 +51,24 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
   const [protoFilter, setProtoFilter] = useState('');
 
   useEffect(() => {
-    setNewUsername(currentUser);
-  }, [currentUser]);
+    setNewUsername(user.username);
+    setDisplayName(user.display_name || '');
+  }, [user.username, user.display_name]);
 
   const loadSettings = async () => {
     const s = await api.settings();
-    setRegion(s.s3_region);
-    setDomains(s.s3_base_domains || []);
-    setCorsText((s.cors_allowed_origins || ['*']).join(', '));
+    setInfo(s);
   };
 
   const loadAudit = async (proto = protoFilter, targetPage = page, targetSize = rowsPerPage) => {
     setAuditLoading(true);
     try {
-      const res = await api.audit(proto, '', targetPage + 1, targetSize);
+      const res = await api.audit(proto, '', targetPage + 1, targetSize, 'mine');
       const items = res.items || [];
       const total = res.total || 0;
       if (targetPage > 0 && items.length === 0 && total > 0) {
         const lastPage = Math.max(0, Math.ceil(total / targetSize) - 1);
-        const clamped = await api.audit(proto, '', lastPage + 1, targetSize);
+        const clamped = await api.audit(proto, '', lastPage + 1, targetSize, 'mine');
         setPage(lastPage);
         setLogs(clamped.items || []);
         setAuditTotal(clamped.total || 0);
@@ -90,54 +87,25 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
       .finally(() => setLoading(false));
   }, []);
 
-  const addDomain = () => {
-    const d = newDomain.trim().toLowerCase();
-    if (!d || domains.includes(d)) return;
-    setDomains([...domains, d]);
-    setNewDomain('');
-  };
-
-  const saveSettings = async () => {
-    try {
-      const cors = corsText
-        .split(',')
-        .map((x) => x.trim())
-        .filter(Boolean);
-      await api.updateSettings({
-        s3_region: region,
-        s3_base_domains: domains,
-        cors_allowed_origins: cors,
-      });
-      notify('网关设置已保存并热生效', 'success');
-      await loadAudit();
-    } catch (e: any) {
-      notify(e.message, 'error');
-    }
-  };
-
   const saveProfile = async () => {
     try {
       const res = await api.updateProfile({
         current_password: curPwd,
         new_username: newUsername.trim(),
+        display_name: displayName.trim(),
         new_password: newPwd,
       });
       setCurPwd('');
       setNewPwd('');
-      onUserRenamed(res.username);
-      notify(`管理员账号已更新（当前用户：${res.username}）`, 'success');
+      onUserUpdated({
+        id: res.id,
+        username: res.username,
+        display_name: res.display_name,
+        role: res.role,
+        version: user.version,
+      });
+      notify(`账号信息已更新（${res.username}）`, 'success');
       await loadAudit();
-    } catch (e: any) {
-      notify(e.message, 'error');
-    }
-  };
-
-  const clearAudit = async () => {
-    try {
-      await api.clearAudit();
-      setPage(0);
-      await loadAudit(protoFilter, 0, rowsPerPage);
-      notify('已清空历史审计日志', 'success');
     } catch (e: any) {
       notify(e.message, 'error');
     }
@@ -150,100 +118,56 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
     return { bgcolor: md3.secondaryContainer, color: md3.onSecondaryContainer };
   };
 
-  const canSaveProfile =
-    Boolean(curPwd) &&
-    newUsername.trim().length >= 2 &&
-    (newUsername.trim() !== currentUser || newPwd.length >= 6);
+  const profileChanged =
+    newUsername.trim() !== user.username ||
+    displayName.trim() !== (user.display_name || '') ||
+    newPwd.length >= 6;
+  const canSaveProfile = Boolean(curPwd) && newUsername.trim().length >= 2 && profileChanged;
 
   return (
     <Stack spacing={3}>
       <Box>
-        <Typography variant="h4">设置与审计</Typography>
+        <Typography variant="h4">账号与审计</Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75 }}>
-          S3 虚拟域名热配置、管理员账号安全与全链路审计日志
+          个人资料与密码安全、网关接入信息与个人操作审计记录
         </Typography>
       </Box>
 
       {loading ? (
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '7fr 5fr' }, gap: 2.5 }}>
-          <Skeleton variant="rounded" height={280} sx={{ borderRadius: '20px' }} />
-          <Skeleton variant="rounded" height={280} sx={{ borderRadius: '20px' }} />
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '6fr 6fr' }, gap: 2.5 }}>
+          <Skeleton variant="rounded" height={260} sx={{ borderRadius: '20px' }} />
+          <Skeleton variant="rounded" height={260} sx={{ borderRadius: '20px' }} />
         </Box>
       ) : (
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '7fr 5fr' }, gap: 2.5 }}>
-          <Card>
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '6fr 6fr' }, gap: 2.5 }}>
+          <Card className="md3-card-hover">
             <CardContent sx={{ p: 3 }}>
-              <Typography variant="subtitle1" mb={2}>
-                S3 虚拟主机风格 (Virtual-Hosted Style)
-              </Typography>
-              <Stack spacing={2}>
-                <TextField
+              <Stack direction="row" justifyContent="space-between" alignItems="center" mb={2}>
+                <Typography variant="subtitle1">个人账号与密码</Typography>
+                <Chip
                   size="small"
-                  label="默认 S3 Region"
-                  value={region}
-                  onChange={(e) => setRegion(e.target.value)}
+                  label={user.role === 'admin' ? '管理员' : '普通用户'}
+                  sx={{
+                    bgcolor: user.role === 'admin' ? md3.primaryContainer : md3.secondaryContainer,
+                    color: user.role === 'admin' ? md3.onPrimaryContainer : md3.onSecondaryContainer,
+                  }}
                 />
-                <Box>
-                  <Stack direction="row" spacing={1} mb={1}>
-                    <TextField
-                      fullWidth
-                      size="small"
-                      label="添加虚拟主机基础域名"
-                      placeholder="例如 s3.example.com"
-                      value={newDomain}
-                      onChange={(e) => setNewDomain(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          addDomain();
-                        }
-                      }}
-                    />
-                    <Button variant="outlined" onClick={addDomain}>
-                      添加
-                    </Button>
-                  </Stack>
-                  <Stack direction="row" spacing={1} flexWrap="wrap">
-                    {domains.map((d) => (
-                      <Chip
-                        key={d}
-                        label={`*.${d}`}
-                        onDelete={() => setDomains(domains.filter((x) => x !== d))}
-                        sx={{ bgcolor: md3.secondaryContainer, color: md3.onSecondaryContainer }}
-                      />
-                    ))}
-                  </Stack>
-                  {domains[0] && (
-                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
-                      访问预览：<code>https://&lt;bucket&gt;.{domains[0]}/object-key</code>（未命中时自动回退 Path-Style）
-                    </Typography>
-                  )}
-                </Box>
-                <TextField
-                  size="small"
-                  label="全局允许 CORS Origin（逗号分隔）"
-                  value={corsText}
-                  onChange={(e) => setCorsText(e.target.value)}
-                />
-                <Button variant="contained" startIcon={<SaveRoundedIcon />} sx={{ alignSelf: 'flex-start' }} onClick={saveSettings}>
-                  保存并热生效
-                </Button>
               </Stack>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardContent sx={{ p: 3 }}>
-              <Typography variant="subtitle1" mb={2}>
-                管理员账号与密码
-              </Typography>
               <Stack spacing={2}>
-                <TextField
-                  size="small"
-                  label="管理员用户名"
-                  value={newUsername}
-                  onChange={(e) => setNewUsername(e.target.value)}
-                />
+                <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 2 }}>
+                  <TextField
+                    size="small"
+                    label="用户名"
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value)}
+                  />
+                  <TextField
+                    size="small"
+                    label="显示名称"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                  />
+                </Box>
                 <TextField
                   size="small"
                   type="password"
@@ -254,7 +178,7 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
                 <TextField
                   size="small"
                   type="password"
-                  label="新密码（留空则仅修改用户名）"
+                  label="新密码（留空则不修改密码）"
                   value={newPwd}
                   onChange={(e) => setNewPwd(e.target.value)}
                 />
@@ -270,6 +194,59 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
               </Stack>
             </CardContent>
           </Card>
+
+          <Card className="md3-card-hover">
+            <CardContent sx={{ p: 3 }}>
+              <Typography variant="subtitle1" mb={2}>
+                网关接入信息
+              </Typography>
+              <Stack spacing={2}>
+                <Box>
+                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.75 }}>
+                    可用协议端点
+                  </Typography>
+                  <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                    {info?.s3_listen && <Chip size="small" label={`S3: ${info.s3_listen}`} sx={{ bgcolor: md3.primaryContainer, color: md3.onPrimaryContainer }} />}
+                    {info?.webdav_listen && <Chip size="small" label={`WebDAV: ${info.webdav_listen}`} sx={{ bgcolor: md3.secondaryContainer, color: md3.onSecondaryContainer }} />}
+                    {info?.sftp_listen && <Chip size="small" label={`SFTP: ${info.sftp_listen}`} sx={{ bgcolor: md3.secondaryContainer, color: md3.onSecondaryContainer }} />}
+                    {info?.s3_region && <Chip size="small" variant="outlined" label={`Region: ${info.s3_region}`} />}
+                  </Stack>
+                </Box>
+
+                <Box>
+                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.75 }}>
+                    S3 虚拟主机基础域名
+                  </Typography>
+                  <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                    {(info?.s3_base_domains || []).map((d) => (
+                      <Chip
+                        key={d}
+                        size="small"
+                        label={`*.${d}`}
+                        sx={{ fontFamily: "'JetBrains Mono', monospace", bgcolor: md3.surfaceContainerHighest }}
+                      />
+                    ))}
+                  </Stack>
+                  {info?.s3_base_domains?.[0] && (
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
+                      访问预览：<code>https://&lt;bucket&gt;.{info.s3_base_domains[0]}/object-key</code>（未命中时自动回退 Path-Style）
+                    </Typography>
+                  )}
+                </Box>
+
+                {user.role === 'admin' && onSwitchToAdmin && (
+                  <Button
+                    variant="outlined"
+                    startIcon={<AdminPanelSettingsRoundedIcon />}
+                    sx={{ alignSelf: 'flex-start', mt: 0.5 }}
+                    onClick={onSwitchToAdmin}
+                  >
+                    前往管理后台修改全局设置
+                  </Button>
+                )}
+              </Stack>
+            </CardContent>
+          </Card>
         </Box>
       )}
 
@@ -278,7 +255,7 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
           <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" alignItems={{ sm: 'center' }} spacing={2} mb={2}>
             <Box>
               <Stack direction="row" spacing={1} alignItems="center">
-                <Typography variant="subtitle1">实时审计日志</Typography>
+                <Typography variant="subtitle1">我的审计日志</Typography>
                 <Chip
                   size="small"
                   label={`共 ${auditTotal} 条`}
@@ -286,7 +263,7 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
                 />
               </Stack>
               <Typography variant="caption" color="text.secondary">
-                完整覆盖数据面（S3 / WebDAV / SFTP）与控制面（登录、创建凭证/通道/挂载、修改设置）
+                仅展示与当前账号、名下凭证及 Bucket 相关的操作记录
               </Typography>
             </Box>
             <Stack direction="row" spacing={1}>
@@ -314,9 +291,6 @@ export default function SettingsAndAudit({ notify, currentUser, onUserRenamed }:
               </TextField>
               <Button variant="outlined" size="small" startIcon={<RefreshRoundedIcon />} onClick={() => loadAudit()}>
                 刷新
-              </Button>
-              <Button variant="outlined" size="small" color="error" startIcon={<DeleteSweepRoundedIcon />} onClick={clearAudit}>
-                清空
               </Button>
             </Stack>
           </Stack>
