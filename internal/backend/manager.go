@@ -136,26 +136,50 @@ func (m *Manager) SyncRcloneConfig(ctx context.Context) error {
 
 // InvalidateChannel clears cached fs.Fs instances for a channel and re-syncs rclone.conf.
 func (m *Manager) InvalidateChannel(channelID string) {
+	var evicted []fs.Fs
 	m.mu.Lock()
 	prefix := channelID + "|"
-	for k := range m.fsCache {
+	for k, f := range m.fsCache {
 		if strings.HasPrefix(k, prefix) {
+			evicted = append(evicted, f)
 			delete(m.fsCache, k)
 		}
 	}
 	m.mu.Unlock()
+	shutdownEvicted(evicted)
 	_ = m.SyncRcloneConfig(context.Background())
 }
 
 // InvalidateAll clears the entire fs.Fs cache.
 func (m *Manager) InvalidateAll() {
 	m.mu.Lock()
+	evicted := make([]fs.Fs, 0, len(m.fsCache))
+	for _, f := range m.fsCache {
+		evicted = append(evicted, f)
+	}
 	m.fsCache = make(map[string]fs.Fs)
 	m.mu.Unlock()
+	shutdownEvicted(evicted)
+}
+
+func shutdownEvicted(evicted []fs.Fs) {
+	for _, f := range evicted {
+		if sh, ok := f.(fs.Shutdowner); ok {
+			go func(s fs.Shutdowner) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = s.Shutdown(ctx)
+			}(sh)
+		}
+	}
 }
 
 // GetFs returns a cached or freshly instantiated rclone fs.Fs for a Channel + subPath.
 // Calling ri.NewFs directly bypasses Windows drive-letter colon ambiguity in fs.NewFs("name:P:\\path").
+// A non-canceled context is passed to instantiateFs because OAuth2 backends (e.g. Google Drive,
+// OneDrive, GCS) retain the NewFs context inside oauthutil.TokenSource for the lifetime of the
+// cached fs.Fs; tying it to a single HTTP request would cause later token refreshes to fail with
+// "context canceled".
 func (m *Manager) GetFs(ctx context.Context, ch *store.Channel, subPath string, autoCreate bool) (fs.Fs, error) {
 	normSub := NormalizeRelPath(subPath)
 	cacheKey := ch.ID + "|" + normSub
@@ -167,7 +191,7 @@ func (m *Manager) GetFs(ctx context.Context, ch *store.Channel, subPath string, 
 		return cached, nil
 	}
 
-	f, err := m.instantiateFs(ctx, ch, normSub, autoCreate, true)
+	f, err := m.instantiateFs(context.WithoutCancel(ctx), ch, normSub, autoCreate, true)
 	if err != nil {
 		return nil, err
 	}
