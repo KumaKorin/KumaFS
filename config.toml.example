@@ -30,6 +30,14 @@ password = ""
 db = 0
 prefix = "kumafs:"
 
+[passport]
+# Optional: MIAOMC Passport Server v1.1.0+ SSO integration (can also be configured in Admin Panel)
+enabled = false
+base_url = "https://passport.miaomc.cn/api/v1"
+app_id = ""
+app_secret = ""
+# callback_url = "https://kumafs.example.com/api/v1/auth/passport/callback"
+
 [s3]
 region = "us-east-1"
 base_domains = ["s3.localhost", "s3.example.com"]

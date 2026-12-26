@@ -239,6 +239,18 @@ export default function AdminUsers({ notify, currentUser }: Props) {
                                 {isSelf && (
                                   <Chip size="small" label="当前" variant="outlined" sx={{ height: 20, fontSize: 11 }} />
                                 )}
+                                {u.passport_subject_id && (
+                                  <Chip
+                                    size="small"
+                                    label="Passport"
+                                    sx={{
+                                      height: 20,
+                                      fontSize: 10.5,
+                                      bgcolor: md3.tertiaryContainer,
+                                      color: md3.onTertiaryContainer,
+                                    }}
+                                  />
+                                )}
                               </Stack>
                               <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace" }}>
                                 @{u.username}

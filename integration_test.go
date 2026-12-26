@@ -1000,3 +1000,304 @@ func TestMultiAccountIsolationAndAdminPanel(t *testing.T) {
 		t.Fatalf("expected 200 cascade deleting alice, got %d %s", r.StatusCode, string(raw))
 	}
 }
+
+func TestFirstRegisteredUserBecomesAdminAndRegistrationGate(t *testing.T) {
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cfg := config.DefaultConfig()
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.TempDir = filepath.Join(dir, "tmp")
+	_ = cfg.Normalize()
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed an unowned bootstrapped channel/mount/credential (like main.go bootstrap on fresh DB)
+	chDir := filepath.Join(dir, "storage")
+	_ = os.MkdirAll(chDir, 0o755)
+	if err := st.CreateChannel(context.Background(), &store.Channel{
+		ID: "ch-boot", Name: "local-default", Provider: "local", RootPath: chDir, Enabled: true, Status: "healthy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	quota := store.NewDiskQuota(cfg.TempSoftLimitBytes, cfg.TempHardLimitBytes)
+	bm, err := backend.NewManager(cfg.RcloneConfPath(), cfg.TempDir, st, quota, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := vfs.NewMetrics(st)
+	defer metrics.Close()
+	router := vfs.NewRouter(st, bm, vfs.NewRBAC(st), metrics)
+	upMgr, err := uploader.NewManager(cfg, store.NewSQLMultipartStore(st), quota, router, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upMgr.Close()
+	s3Srv := s3api.NewServer(cfg, st, router, upMgr, logger)
+	admSrv, err := adminapi.NewServer("test", cfg, st, router, s3Srv, quota, upMgr.StoreBackendName(), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(admSrv)
+	defer srv.Close()
+
+	// 1. Fresh DB: 0 users -> needs_setup=true, registration_open=true even though allow_registration=false
+	resp, err := http.Get(srv.URL + "/api/v1/auth/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authCfg map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&authCfg)
+	_ = resp.Body.Close()
+	if authCfg["needs_setup"] != true || authCfg["registration_open"] != true || authCfg["allow_registration"] != false {
+		t.Fatalf("unexpected fresh auth config: %+v", authCfg)
+	}
+
+	postJSON := func(p, tok string, body any, method string) (*http.Response, []byte) {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(method, srv.URL+p, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		return res, raw
+	}
+
+	// 2. First registered account becomes admin and claims bootstrapped channel
+	res, raw := postJSON("/api/v1/auth/register", "", map[string]string{
+		"username": "founder", "display_name": "Founder", "password": "strongpassword",
+	}, http.MethodPost)
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("first register failed: %d %s", res.StatusCode, string(raw))
+	}
+	var first struct {
+		ID    string `json:"id"`
+		Role  string `json:"role"`
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(raw, &first)
+	if first.Role != "admin" {
+		t.Fatalf("first user must be admin, got %q", first.Role)
+	}
+	bootCh, err := st.GetChannel(context.Background(), "ch-boot")
+	if err != nil || bootCh.OwnerID != first.ID {
+		t.Fatalf("expected founder %q to claim bootstrapped channel, got owner=%q err=%v", first.ID, bootCh.OwnerID, err)
+	}
+
+	// 3. Now 1 user exists: allow_registration defaults to false -> second register is rejected (403)
+	res, raw = postJSON("/api/v1/auth/register", "", map[string]string{
+		"username": "stranger", "password": "strongpassword",
+	}, http.MethodPost)
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when registration is closed after first user, got %d %s", res.StatusCode, string(raw))
+	}
+
+	// 4. Admin enables allow_registration -> second register succeeds with role="user"
+	res, raw = postJSON("/api/v1/settings", first.Token, map[string]any{
+		"s3_region":            "us-east-1",
+		"s3_base_domains":      []string{"s3.localhost"},
+		"cors_allowed_origins": []string{"*"},
+		"allow_registration":   true,
+	}, http.MethodPut)
+	if res.StatusCode != 200 {
+		t.Fatalf("enable registration failed: %d %s", res.StatusCode, string(raw))
+	}
+	res, raw = postJSON("/api/v1/auth/register", "", map[string]string{
+		"username": "member1", "password": "strongpassword",
+	}, http.MethodPost)
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("second register failed after enabling: %d %s", res.StatusCode, string(raw))
+	}
+	var second struct {
+		Role string `json:"role"`
+	}
+	_ = json.Unmarshal(raw, &second)
+	if second.Role != "user" {
+		t.Fatalf("second user must have role='user', got %q", second.Role)
+	}
+}
+
+func TestMIAOMCPassportFullFlowAndRevocation(t *testing.T) {
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	var revoked bool
+	var needRotate bool
+	rotated := false
+
+	// Mock MIAOMC Passport v1.1.0+ server
+	passportMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/oauth/ticket/generate":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true, "code": 200, "message": "ok",
+				"data": map[string]string{
+					"ticket":      "tkt-mock-1",
+					"redirect_to": "https://passport.mock/authorize?ticket=tkt-mock-1",
+				},
+			})
+		case "/api/v1/oauth/ticket/redeem":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true, "code": 200, "message": "ok",
+				"data": map[string]string{"introspect_token": "it-mock-1"},
+			})
+		case "/api/v1/oauth/introspect/redeem":
+			tok := r.Header.Get("x-miaomc-introspect")
+			if revoked {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": false, "code": 403, "message": "Subject has not authorized this app",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true, "code": 200, "message": "ok",
+				"data": map[string]any{
+					"introspect_data": map[string]any{
+						"app_id":       "550e8400-e29b-41d4-a716-446655440000",
+						"subject_type": "user",
+						"subject_id":   "pairwise-uuid-steve",
+						"subject_name": "SteveMC",
+						"need_rotate":  needRotate && tok == "it-mock-1",
+						"meta_data": map[string]any{
+							"pairwised":  true,
+							"is_rotate":  tok == "it-mock-2",
+							"created_at": time.Now().Unix(),
+							"expired_at": time.Now().Add(7 * 24 * time.Hour).Unix(),
+						},
+					},
+					"required_data": map[string]any{
+						"username":     "steve_mc",
+						"display_name": "SteveMC",
+					},
+				},
+			})
+		case "/api/v1/oauth/introspect/rotate":
+			rotated = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": true, "code": 200, "message": "rotated",
+				"data": map[string]string{"introspect_token": "it-mock-2"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer passportMock.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.TempDir = filepath.Join(dir, "tmp")
+	cfg.PassportEnabled = true
+	cfg.PassportBaseURL = passportMock.URL + "/api/v1"
+	cfg.PassportAppID = "550e8400-e29b-41d4-a716-446655440000"
+	cfg.PassportAppSecret = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	_ = cfg.Normalize()
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	quota := store.NewDiskQuota(cfg.TempSoftLimitBytes, cfg.TempHardLimitBytes)
+	bm, err := backend.NewManager(cfg.RcloneConfPath(), cfg.TempDir, st, quota, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := vfs.NewMetrics(st)
+	defer metrics.Close()
+	router := vfs.NewRouter(st, bm, vfs.NewRBAC(st), metrics)
+	upMgr, err := uploader.NewManager(cfg, store.NewSQLMultipartStore(st), quota, router, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upMgr.Close()
+	s3Srv := s3api.NewServer(cfg, st, router, upMgr, logger)
+	admSrv, err := adminapi.NewServer("test", cfg, st, router, s3Srv, quota, upMgr.StoreBackendName(), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admSrv.SetPassportVerifyTTL(0) // verify every request in test
+	srv := httptest.NewServer(admSrv)
+	defer srv.Close()
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	// 1. Start Passport login on fresh DB
+	startRes, err := noRedirect.Get(srv.URL + "/api/v1/auth/passport/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = startRes.Body.Close()
+	if startRes.StatusCode != http.StatusFound || !strings.Contains(startRes.Header.Get("Location"), "passport.mock/authorize") {
+		t.Fatalf("unexpected passport login redirect: %d %s", startRes.StatusCode, startRes.Header.Get("Location"))
+	}
+
+	// 2. Callback creates first user automatically as admin
+	cbReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/auth/passport/callback?passport-ticket=tkt-mock-1", nil)
+	for _, c := range startRes.Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRes, err := noRedirect.Do(cbReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cbRes.Body.Close()
+	if cbRes.StatusCode != http.StatusFound || cbRes.Header.Get("Location") != "/" {
+		t.Fatalf("unexpected passport callback redirect: %d %s", cbRes.StatusCode, cbRes.Header.Get("Location"))
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range cbRes.Cookies() {
+		if c.Name == "kumafs_session" {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("missing kumafs_session cookie after passport callback")
+	}
+
+	// 3. Call /api/v1/auth/me with need_rotate=true -> triggers silent token rotation
+	needRotate = true
+	meReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/auth/me", nil)
+	meReq.AddCookie(sessionCookie)
+	meRes, err := http.DefaultClient.Do(meReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var me map[string]any
+	_ = json.NewDecoder(meRes.Body).Decode(&me)
+	_ = meRes.Body.Close()
+	if meRes.StatusCode != 200 || me["role"] != "admin" || me["username"] != "steve_mc" || me["passport_subject_id"] != "pairwise-uuid-steve" {
+		t.Fatalf("unexpected passport /me: %d %+v", meRes.StatusCode, me)
+	}
+	if !rotated {
+		t.Fatal("expected Passport introspect token rotation to be triggered")
+	}
+
+	// 4. Revoke at Passport side -> Fail-Closed returns 401
+	revoked = true
+	revReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/auth/me", nil)
+	revReq.AddCookie(sessionCookie)
+	revRes, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = revRes.Body.Close()
+	if revRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after Passport revocation, got %d", revRes.StatusCode)
+	}
+}

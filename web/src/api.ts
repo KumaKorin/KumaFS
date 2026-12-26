@@ -32,7 +32,19 @@ export interface AuthUser {
   username: string;
   display_name: string;
   role: 'admin' | 'user';
+  has_password?: boolean;
+  passport_subject_id?: string;
+  passport_subject_type?: string;
+  passport_subject_name?: string;
   version?: string;
+}
+
+export interface AuthConfig {
+  has_users: boolean;
+  needs_setup: boolean;
+  allow_registration: boolean;
+  registration_open: boolean;
+  passport_enabled: boolean;
 }
 
 export interface ResourceCount {
@@ -47,6 +59,10 @@ export interface UserWithCounts {
   display_name: string;
   role: 'admin' | 'user';
   enabled: boolean;
+  has_password?: boolean;
+  passport_subject_id?: string;
+  passport_subject_type?: string;
+  passport_subject_name?: string;
   created_at: string;
   updated_at: string;
   counts: ResourceCount;
@@ -209,6 +225,7 @@ export interface Overview {
 
 export interface AdminOverview extends Omit<Overview, 'counts'> {
   allow_registration: boolean;
+  passport_enabled?: boolean;
   counts: {
     users: number;
     enabled_users: number;
@@ -225,6 +242,11 @@ export interface SettingsData {
   s3_base_domains: string[];
   cors_allowed_origins: string[];
   allow_registration: boolean;
+  passport_enabled?: boolean;
+  passport_base_url?: string;
+  passport_app_id?: string;
+  passport_callback_url?: string;
+  passport_secret_configured?: boolean;
   s3_listen: string;
   webdav_listen: string;
   sftp_listen: string;
@@ -261,7 +283,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  authConfig: () => req<{ allow_registration: boolean }>('/api/v1/auth/config'),
+  authConfig: () => req<AuthConfig>('/api/v1/auth/config'),
   me: () => req<AuthUser>('/api/v1/auth/me'),
   login: (username: string, password: string) =>
     req<AuthUser & { token: string }>('/api/v1/auth/login', {
@@ -273,6 +295,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  passportBindStart: () =>
+    req<{ redirect_to: string }>('/api/v1/auth/passport/bind', { method: 'POST' }),
+  passportUnbind: () =>
+    req('/api/v1/auth/passport/bind', { method: 'DELETE' }),
   logout: () => req('/api/v1/auth/logout', { method: 'POST' }),
   updateProfile: (payload: {
     current_password: string;
@@ -390,6 +416,11 @@ export const api = {
     s3_base_domains: string[];
     cors_allowed_origins: string[];
     allow_registration?: boolean;
+    passport_enabled?: boolean;
+    passport_base_url?: string;
+    passport_app_id?: string;
+    passport_app_secret?: string;
+    passport_callback_url?: string;
   }) => req<SettingsData>('/api/v1/settings', { method: 'PUT', body: JSON.stringify(s) }),
 
   audit: (protocol = '', bucket = '', page = 1, pageSize = 20, scope = 'mine') =>

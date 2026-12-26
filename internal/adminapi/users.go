@@ -25,16 +25,20 @@ func (s *Server) allowRegistration(r *http.Request) bool {
 }
 
 func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
+	count, _ := s.store.CountAdminUsers(r.Context())
+	needsSetup := count == 0
+	allowReg := s.allowRegistration(r)
+	pcfg := s.passportConfig(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"allow_registration": s.allowRegistration(r),
+		"has_users":          count > 0,
+		"needs_setup":        needsSetup,
+		"allow_registration": allowReg,
+		"registration_open":  needsSetup || allowReg,
+		"passport_enabled":   pcfg.IsReady(),
 	})
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !s.allowRegistration(r) {
-		writeErr(w, http.StatusForbidden, "当前系统已关闭自助注册，请联系管理员创建账号")
-		return
-	}
 	var req struct {
 		Username    string `json:"username"`
 		DisplayName string `json:"display_name"`
@@ -65,13 +69,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Role:         "user",
 		Enabled:      true,
 	}
-	if err := s.store.CreateUser(r.Context(), u); err != nil {
+	isFirst, err := s.store.CreateUserAutoRole(r.Context(), u, s.allowRegistration(r))
+	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, store.ErrConflict) {
+		msg := err.Error()
+		if errors.Is(err, store.ErrRegistrationClosed) {
+			status = http.StatusForbidden
+			msg = "当前系统已关闭自助注册，请联系管理员创建账号"
+		} else if errors.Is(err, store.ErrConflict) {
 			status = http.StatusConflict
 		}
-		s.recordAudit(r, username, "UserRegister", "", username, status, 0, err.Error())
-		writeErr(w, status, err.Error())
+		s.recordAudit(r, username, "UserRegister", "", username, status, 0, msg)
+		writeErr(w, status, msg)
 		return
 	}
 	tok := s.signToken(u)
@@ -83,13 +92,21 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
-	s.recordAudit(r, u.Username, "UserRegister", "", u.Username, http.StatusCreated, 0, "")
+	action := "UserRegister"
+	if isFirst {
+		action = "InitAdminRegister"
+	}
+	s.recordAudit(r, u.Username, action, u.Role, u.Username, http.StatusCreated, 0, "")
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":           u.ID,
-		"username":     u.Username,
-		"display_name": u.DisplayName,
-		"role":         u.Role,
-		"token":        tok,
+		"id":                    u.ID,
+		"username":              u.Username,
+		"display_name":          u.DisplayName,
+		"role":                  u.Role,
+		"has_password":          u.HasPassword,
+		"passport_subject_id":   u.PassportSubjectID,
+		"passport_subject_type": u.PassportSubjectType,
+		"passport_subject_name": u.PassportSubjectName,
+		"token":                 tok,
 	})
 }
 
@@ -124,6 +141,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request, _ *
 		"db_driver":            s.store.Driver(),
 		"multipart_store":      s.multipartStore,
 		"allow_registration":   s.allowRegistration(r),
+		"passport_enabled":     s.passportConfig(r.Context()).IsReady(),
 		"admin_listen":         s.cfg.AdminListen,
 		"s3_listen":            s.cfg.S3Listen,
 		"webdav_listen":        s.cfg.WebDAVListen,

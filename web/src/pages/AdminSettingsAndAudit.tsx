@@ -26,6 +26,8 @@ import SaveRoundedIcon from '@mui/icons-material/SaveRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
 import DeleteSweepRoundedIcon from '@mui/icons-material/DeleteSweepRounded';
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded';
+import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded';
+import VerifiedUserRoundedIcon from '@mui/icons-material/VerifiedUserRounded';
 import { api, AuditLog, formatBytes, SettingsData } from '../api';
 
 interface Props {
@@ -44,6 +46,13 @@ export default function AdminSettingsAndAudit({ notify }: Props) {
   const [allowReg, setAllowReg] = useState(false);
   const [info, setInfo] = useState<SettingsData | null>(null);
 
+  const [passportEnabled, setPassportEnabled] = useState(false);
+  const [passportBaseURL, setPassportBaseURL] = useState('https://passport.miaomc.cn/api/v1');
+  const [passportAppID, setPassportAppID] = useState('');
+  const [passportAppSecret, setPassportAppSecret] = useState('');
+  const [passportSecretConfigured, setPassportSecretConfigured] = useState(false);
+  const [passportCallbackURL, setPassportCallbackURL] = useState('');
+
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [auditTotal, setAuditTotal] = useState(0);
   const [page, setPage] = useState(0);
@@ -59,6 +68,12 @@ export default function AdminSettingsAndAudit({ notify }: Props) {
     setDomains(s.s3_base_domains || []);
     setCorsText((s.cors_allowed_origins || ['*']).join(', '));
     setAllowReg(Boolean(s.allow_registration));
+    setPassportEnabled(Boolean(s.passport_enabled));
+    setPassportBaseURL(s.passport_base_url || 'https://passport.miaomc.cn/api/v1');
+    setPassportAppID(s.passport_app_id || '');
+    setPassportCallbackURL(s.passport_callback_url || '');
+    setPassportSecretConfigured(Boolean(s.passport_secret_configured));
+    setPassportAppSecret('');
   };
 
   const loadAudit = async (
@@ -118,6 +133,34 @@ export default function AdminSettingsAndAudit({ notify }: Props) {
       notify(e.message, 'error');
     }
   };
+
+  const savePassportSettings = async () => {
+    try {
+      const cors = corsText
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+      const res = await api.updateSettings({
+        s3_region: region,
+        s3_base_domains: domains,
+        cors_allowed_origins: cors,
+        allow_registration: allowReg,
+        passport_enabled: passportEnabled,
+        passport_base_url: passportBaseURL.trim(),
+        passport_app_id: passportAppID.trim(),
+        passport_app_secret: passportAppSecret.trim() || undefined,
+        passport_callback_url: passportCallbackURL.trim(),
+      });
+      setPassportSecretConfigured(Boolean(res.passport_secret_configured));
+      setPassportAppSecret('');
+      notify('MIAOMC Passport 配置已保存并生效', 'success');
+      await loadAudit();
+    } catch (e: any) {
+      notify(e.message, 'error');
+    }
+  };
+
+  const defaultCallbackURL = `${window.location.origin}/api/v1/auth/passport/callback`;
 
   const clearAudit = async () => {
     if (!window.confirm('确定清空全站历史审计日志吗？')) return;
@@ -237,7 +280,7 @@ export default function AdminSettingsAndAudit({ notify }: Props) {
                       开放新用户自助注册
                     </Typography>
                     <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.25 }}>
-                      开启后，登录页将显示「注册账号」入口，新账号默认为普通用户并拥有独立租户空间
+                      无账号时默认开放注册且首个账号为管理员；已有账号后受此开关控制（默认关闭）
                     </Typography>
                   </Box>
                   <Switch
@@ -267,6 +310,91 @@ export default function AdminSettingsAndAudit({ notify }: Props) {
             </CardContent>
           </Card>
         </Box>
+      )}
+
+      {!loading && (
+        <Card className="md3-card-hover">
+          <CardContent sx={{ p: 3 }}>
+            <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" alignItems={{ sm: 'center' }} spacing={1.5} mb={2.5}>
+              <Stack direction="row" spacing={1.25} alignItems="center">
+                <VerifiedUserRoundedIcon color="primary" />
+                <Box>
+                  <Typography variant="subtitle1">MIAOMC Passport 单点登录 (SSO)</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    对接 v1.1.0+ Ticket + Introspect HMAC-SHA256 协议（支持登录、注册初始化及账号绑定）
+                  </Typography>
+                </Box>
+              </Stack>
+              <Stack direction="row" spacing={1} alignItems="center">
+                <Typography variant="body2" fontWeight={600}>
+                  {passportEnabled ? '已启用' : '未启用'}
+                </Typography>
+                <Switch checked={passportEnabled} onChange={(e) => setPassportEnabled(e.target.checked)} />
+              </Stack>
+            </Stack>
+
+            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2 }}>
+              <TextField
+                fullWidth
+                size="small"
+                label="API Base URL"
+                value={passportBaseURL}
+                onChange={(e) => setPassportBaseURL(e.target.value)}
+                placeholder="https://passport.miaomc.cn/api/v1"
+              />
+              <TextField
+                fullWidth
+                size="small"
+                label="App ID (UUID)"
+                value={passportAppID}
+                onChange={(e) => setPassportAppID(e.target.value)}
+                placeholder="例如 550e8400-e29b-41d4-a716-446655440000"
+              />
+              <TextField
+                fullWidth
+                size="small"
+                type="password"
+                label="App Secret（64 位十六进制，仅写入不回显）"
+                value={passportAppSecret}
+                onChange={(e) => setPassportAppSecret(e.target.value)}
+                placeholder={passportSecretConfigured ? '已配置，留空保持不变' : '粘贴 Passport 开放平台生成的 Secret'}
+                helperText={passportSecretConfigured ? '当前数据库已安全保存 App Secret，留空将保留原密钥' : undefined}
+              />
+              <Stack direction="row" spacing={1} alignItems="flex-start">
+                <TextField
+                  fullWidth
+                  size="small"
+                  label="Callback URL（留空则自动按当前访问域名生成）"
+                  value={passportCallbackURL}
+                  onChange={(e) => setPassportCallbackURL(e.target.value)}
+                  placeholder={defaultCallbackURL}
+                  helperText={`建议在开放平台白名单登记：${passportCallbackURL.trim() || defaultCallbackURL}`}
+                />
+                <Button
+                  variant="outlined"
+                  size="small"
+                  sx={{ mt: 0.25, px: 1.5, minWidth: 'auto' }}
+                  onClick={() => {
+                    navigator.clipboard
+                      .writeText(passportCallbackURL.trim() || defaultCallbackURL)
+                      .then(() => notify('已复制回调地址', 'success'));
+                  }}
+                >
+                  <ContentCopyRoundedIcon fontSize="small" />
+                </Button>
+              </Stack>
+            </Box>
+
+            <Button
+              variant="contained"
+              startIcon={<SaveRoundedIcon />}
+              sx={{ mt: 2.5 }}
+              onClick={savePassportSettings}
+            >
+              保存 Passport 配置
+            </Button>
+          </CardContent>
+        </Card>
       )}
 
       <Card>

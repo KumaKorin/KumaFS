@@ -261,14 +261,7 @@ func bootstrap(ctx context.Context, cfg *config.Config, st *store.Store, logger 
 		return err
 	}
 	if adminCount == 0 {
-		hash, err := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), bcrypt.DefaultCost)
-		if err != nil {
-			return err
-		}
-		if err := st.UpsertAdminUser(ctx, cfg.AdminUser, string(hash)); err != nil {
-			return err
-		}
-		logger.Info("bootstrapped initial admin account", "username", cfg.AdminUser, "hint", "change password in WebAdmin Settings after first login")
+		logger.Info("no accounts exist yet; open WebAdmin to register the first administrator account")
 	}
 
 	if !cfg.BootstrapLocal {

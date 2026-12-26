@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound           = errors.New("not found")
+	ErrConflict           = errors.New("conflict")
+	ErrRegistrationClosed = errors.New("registration closed")
 )
 
 // Channel represents a configured backend storage provider (backed by rclone).
@@ -115,16 +116,31 @@ type AuditLog struct {
 	ErrorMsg    string    `json:"error_msg,omitempty"`
 }
 
-// AdminUser stores a bcrypt-hashed console account (role: "admin" | "user").
+// AdminUser stores a console account (role: "admin" | "user"), supporting local password and/or MIAOMC Passport SSO.
 type AdminUser struct {
-	ID           string    `json:"id"`
-	Username     string    `json:"username"`
-	DisplayName  string    `json:"display_name"`
-	PasswordHash string    `json:"-"`
-	Role         string    `json:"role"` // "admin" | "user"
-	Enabled      bool      `json:"enabled"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID                  string    `json:"id"`
+	Username            string    `json:"username"`
+	DisplayName         string    `json:"display_name"`
+	PasswordHash        string    `json:"-"`
+	HasPassword         bool      `json:"has_password"`
+	Role                string    `json:"role"` // "admin" | "user"
+	Enabled             bool      `json:"enabled"`
+	PassportSubjectID   string    `json:"passport_subject_id,omitempty"`
+	PassportSubjectType string    `json:"passport_subject_type,omitempty"`
+	PassportSubjectName string    `json:"passport_subject_name,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// PassportSession stores the server-side mapping between a KumaFS session ID and MIAOMC Passport introspect_token.
+type PassportSession struct {
+	SessionID       string    `json:"session_id"`
+	UserID          string    `json:"user_id"`
+	SubjectID       string    `json:"subject_id"`
+	IntrospectToken string    `json:"-"`
+	VerifiedAt      time.Time `json:"verified_at"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // Store wraps SQLite (default) or MySQL persistence for all KumaFS metadata and audit logs.
@@ -232,6 +248,17 @@ CREATE TABLE IF NOT EXISTS admin_users (
 	password_hash TEXT NOT NULL,
 	updated_at    INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS passport_sessions (
+	session_id       TEXT PRIMARY KEY,
+	user_id          TEXT NOT NULL,
+	subject_id       TEXT NOT NULL,
+	introspect_token TEXT NOT NULL,
+	verified_at      INTEGER NOT NULL,
+	expires_at       INTEGER NOT NULL,
+	updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_passport_sessions_user ON passport_sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS channels (
 	id          TEXT PRIMARY KEY,
@@ -342,6 +369,17 @@ func (s *Store) migrateMySQL() error {
 			username VARCHAR(191) NOT NULL PRIMARY KEY,
 			password_hash VARCHAR(255) NOT NULL,
 			updated_at BIGINT NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+
+		`CREATE TABLE IF NOT EXISTS passport_sessions (
+			session_id VARCHAR(128) NOT NULL PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			subject_id VARCHAR(191) NOT NULL,
+			introspect_token TEXT NOT NULL,
+			verified_at BIGINT NOT NULL,
+			expires_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			INDEX idx_passport_sessions_user (user_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 
 		`CREATE TABLE IF NOT EXISTS channels (
@@ -497,7 +535,9 @@ func (s *Store) CountAdminUsers(ctx context.Context) (int, error) {
 
 func (s *Store) GetAdminUser(ctx context.Context, username string) (*AdminUser, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, username, display_name, password_hash, role, enabled, created_at, updated_at
+		SELECT id, username, display_name, password_hash, role, enabled,
+		       passport_subject_id, passport_subject_type, passport_subject_name,
+		       created_at, updated_at
 		FROM admin_users WHERE username = ?`, username)
 	return scanAdminUser(row)
 }

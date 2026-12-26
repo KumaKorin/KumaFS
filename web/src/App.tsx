@@ -10,6 +10,7 @@ import {
   CircularProgress,
   Container,
   CssBaseline,
+  Divider,
   Drawer,
   IconButton,
   List,
@@ -44,8 +45,9 @@ import GroupRoundedIcon from '@mui/icons-material/GroupRounded';
 import Inventory2RoundedIcon from '@mui/icons-material/Inventory2Rounded';
 import TuneRoundedIcon from '@mui/icons-material/TuneRounded';
 import InsightsRoundedIcon from '@mui/icons-material/InsightsRounded';
+import VerifiedUserRoundedIcon from '@mui/icons-material/VerifiedUserRounded';
 
-import { api, AuthUser } from './api';
+import { api, AuthConfig, AuthUser } from './api';
 import { createExpressiveTheme } from './theme';
 import KumaLogo from './components/KumaLogo';
 import Dashboard from './pages/Dashboard';
@@ -90,7 +92,13 @@ export default function App() {
   const theme = useMemo(() => createExpressiveTheme(mode), [mode]);
 
   const [checking, setChecking] = useState(true);
-  const [allowRegistration, setAllowRegistration] = useState(false);
+  const [authConfig, setAuthConfig] = useState<AuthConfig>({
+    has_users: true,
+    needs_setup: false,
+    allow_registration: false,
+    registration_open: false,
+    passport_enabled: false,
+  });
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
 
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -102,7 +110,7 @@ export default function App() {
   const [adminPage, setAdminPage] = useState<AdminPageKey>('admin-overview');
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const [loginUser, setLoginUser] = useState('admin');
+  const [loginUser, setLoginUser] = useState('');
   const [loginDisplayName, setLoginDisplayName] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
@@ -114,10 +122,27 @@ export default function App() {
   };
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const pErr = params.get('passport_error');
+    const pNotice = params.get('passport_notice');
+    if (pErr) {
+      setLoginErr(pErr);
+      setSnack({ msg: pErr, severity: 'error' });
+    } else if (pNotice === 'bound') {
+      setSnack({ msg: 'MIAOMC Passport 绑定成功', severity: 'success' });
+      setUserPage('settings');
+    }
+    if (pErr || pNotice) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
     Promise.allSettled([api.authConfig(), api.me()])
       .then(([cfgRes, meRes]) => {
         if (cfgRes.status === 'fulfilled') {
-          setAllowRegistration(Boolean(cfgRes.value.allow_registration));
+          setAuthConfig(cfgRes.value);
+          if (cfgRes.value.needs_setup) {
+            setAuthMode('register');
+          }
         }
         if (meRes.status === 'fulfilled') {
           setUser(meRes.value);
@@ -167,7 +192,17 @@ export default function App() {
         username: res.username,
         display_name: res.display_name,
         role: res.role,
+        has_password: res.has_password,
+        passport_subject_id: res.passport_subject_id,
+        passport_subject_type: res.passport_subject_type,
+        passport_subject_name: res.passport_subject_name,
       });
+      setAuthConfig((prev) => ({
+        ...prev,
+        has_users: true,
+        needs_setup: false,
+        registration_open: prev.allow_registration,
+      }));
       if (res.role !== 'admin') {
         setPanelMode('user');
         localStorage.setItem('kumafs_panel_mode', 'user');
@@ -185,7 +220,13 @@ export default function App() {
   const handleLogout = async () => {
     await api.logout();
     setUser(null);
-    setAuthMode('login');
+    const cfg = await api.authConfig().catch(() => null);
+    if (cfg) {
+      setAuthConfig(cfg);
+      setAuthMode(cfg.needs_setup ? 'register' : 'login');
+    } else {
+      setAuthMode('login');
+    }
   };
 
   const currentNav = effectivePanel === 'admin' ? ADMIN_NAV_ITEMS : USER_NAV_ITEMS;
@@ -354,7 +395,13 @@ export default function App() {
                   </IconButton>
                 </Stack>
 
-                {allowRegistration && (
+                {authConfig.needs_setup && (
+                  <Alert severity="info" sx={{ borderRadius: 3 }}>
+                    初始化系统：当前尚无账号，首个注册的账号将自动成为管理员
+                  </Alert>
+                )}
+
+                {!authConfig.needs_setup && authConfig.allow_registration && (
                   <ToggleButtonGroup
                     exclusive
                     fullWidth
@@ -364,9 +411,6 @@ export default function App() {
                       if (val === 'login' || val === 'register') {
                         setAuthMode(val);
                         setLoginErr('');
-                        if (val === 'register' && loginUser === 'admin') {
-                          setLoginUser('');
-                        }
                       }
                     }}
                     sx={{
@@ -418,12 +462,32 @@ export default function App() {
                   autoFocus
                 />
                 <Button fullWidth type="submit" variant="contained" size="large" disabled={loggingIn}>
-                  {loggingIn ? <CircularProgress size={20} color="inherit" /> : authMode === 'register' ? '注册并登录' : '登录'}
+                  {loggingIn ? (
+                    <CircularProgress size={20} color="inherit" />
+                  ) : authConfig.needs_setup ? (
+                    '创建管理员账号'
+                  ) : authMode === 'register' ? (
+                    '注册并登录'
+                  ) : (
+                    '登录'
+                  )}
                 </Button>
-                {authMode === 'login' && (
-                  <Typography variant="caption" color="text.secondary" textAlign="center">
-                    默认初始账密：admin / kumafs123
-                  </Typography>
+
+                {authConfig.passport_enabled && (
+                  <>
+                    <Divider sx={{ fontSize: 12, color: 'text.secondary' }}>或</Divider>
+                    <Button
+                      fullWidth
+                      variant="outlined"
+                      size="large"
+                      startIcon={<VerifiedUserRoundedIcon />}
+                      onClick={() => {
+                        window.location.href = '/api/v1/auth/passport/login';
+                      }}
+                    >
+                      {authConfig.needs_setup ? '使用 MIAOMC Passport 初始化管理员' : '使用 MIAOMC Passport 登录'}
+                    </Button>
+                  </>
                 )}
               </Stack>
             </CardContent>

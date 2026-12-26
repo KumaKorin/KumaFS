@@ -47,6 +47,13 @@ type Config struct {
 	RedisDB       int
 	RedisPrefix   string
 
+	// Optional MIAOMC Passport Server v1.1.0+ SSO integration
+	PassportEnabled     bool
+	PassportBaseURL     string
+	PassportAppID       string
+	PassportAppSecret   string
+	PassportCallbackURL string
+
 	// S3 protocol settings (runtime overrides stored in database settings table take precedence once saved)
 	S3Region      string
 	S3BaseDomains []string
@@ -66,6 +73,7 @@ type tomlConfig struct {
 	Admin    tomlAdminConfig    `toml:"admin"`
 	Database tomlDatabaseConfig `toml:"database"`
 	Redis    tomlRedisConfig    `toml:"redis"`
+	Passport tomlPassportConfig `toml:"passport"`
 	S3       tomlS3Config       `toml:"s3"`
 	Storage  tomlStorageConfig  `toml:"storage"`
 }
@@ -97,6 +105,14 @@ type tomlRedisConfig struct {
 	Password *string `toml:"password"`
 	DB       *int    `toml:"db"`
 	Prefix   *string `toml:"prefix"`
+}
+
+type tomlPassportConfig struct {
+	Enabled     *bool   `toml:"enabled"`
+	BaseURL     *string `toml:"base_url"`
+	AppID       *string `toml:"app_id"`
+	AppSecret   *string `toml:"app_secret"`
+	CallbackURL *string `toml:"callback_url"`
 }
 
 type tomlS3Config struct {
@@ -132,6 +148,8 @@ func DefaultConfig() *Config {
 		RedisAddr:          "127.0.0.1:6379",
 		RedisDB:            0,
 		RedisPrefix:        "kumafs:",
+		PassportEnabled:    false,
+		PassportBaseURL:    "https://passport.miaomc.cn/api/v1",
 		S3Region:           "us-east-1",
 		S3BaseDomains:      []string{"s3.localhost"},
 		CORSOrigins:        []string{"*"},
@@ -257,6 +275,22 @@ func applyTOMLFile(cfg *Config, path string) error {
 		cfg.RedisPrefix = strings.TrimSpace(*tc.Redis.Prefix)
 	}
 
+	if tc.Passport.Enabled != nil {
+		cfg.PassportEnabled = *tc.Passport.Enabled
+	}
+	if tc.Passport.BaseURL != nil {
+		cfg.PassportBaseURL = strings.TrimSpace(*tc.Passport.BaseURL)
+	}
+	if tc.Passport.AppID != nil {
+		cfg.PassportAppID = strings.TrimSpace(*tc.Passport.AppID)
+	}
+	if tc.Passport.AppSecret != nil {
+		cfg.PassportAppSecret = strings.TrimSpace(*tc.Passport.AppSecret)
+	}
+	if tc.Passport.CallbackURL != nil {
+		cfg.PassportCallbackURL = strings.TrimSpace(*tc.Passport.CallbackURL)
+	}
+
 	if tc.S3.Region != nil {
 		cfg.S3Region = strings.TrimSpace(*tc.S3.Region)
 	}
@@ -368,6 +402,22 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.RedisPrefix = v
 	}
 
+	if v := strings.TrimSpace(os.Getenv("PASSPORT_ENABLED")); v != "" {
+		cfg.PassportEnabled = parseBool(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("PASSPORT_BASE_URL")); v != "" {
+		cfg.PassportBaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("PASSPORT_APP_ID")); v != "" {
+		cfg.PassportAppID = v
+	}
+	if v, ok := os.LookupEnv("PASSPORT_APP_SECRET"); ok && strings.TrimSpace(v) != "" {
+		cfg.PassportAppSecret = strings.TrimSpace(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("PASSPORT_CALLBACK_URL")); v != "" {
+		cfg.PassportCallbackURL = v
+	}
+
 	if v := strings.TrimSpace(os.Getenv("S3_REGION")); v != "" {
 		cfg.S3Region = v
 	}
@@ -450,6 +500,11 @@ func (c *Config) Normalize() error {
 	}
 	if c.RedisPrefix == "" {
 		c.RedisPrefix = "kumafs:"
+	}
+	if strings.TrimSpace(c.PassportBaseURL) == "" {
+		c.PassportBaseURL = "https://passport.miaomc.cn/api/v1"
+	} else {
+		c.PassportBaseURL = strings.TrimRight(strings.TrimSpace(c.PassportBaseURL), "/")
 	}
 	if c.S3Region == "" {
 		c.S3Region = "us-east-1"

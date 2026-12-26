@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -55,9 +56,11 @@ type Server struct {
 	s3Srv          *s3api.Server
 	quota          *store.DiskQuota
 	multipartStore string
-	logger         *slog.Logger
-	jwtSecret      []byte
-	mux            *http.ServeMux
+	logger            *slog.Logger
+	jwtSecret         []byte
+	passportVerifyTTL time.Duration
+	rotateLocks       sync.Map
+	mux               *http.ServeMux
 }
 
 func NewServer(version string, cfg *config.Config, st *store.Store, router *vfs.Router, s3Srv *s3api.Server, quota *store.DiskQuota, multipartStore string, logger *slog.Logger) (*Server, error) {
@@ -80,9 +83,10 @@ func NewServer(version string, cfg *config.Config, st *store.Store, router *vfs.
 		s3Srv:          s3Srv,
 		quota:          quota,
 		multipartStore: multipartStore,
-		logger:         logger,
-		jwtSecret:      []byte(secretStr),
-		mux:            http.NewServeMux(),
+		logger:            logger,
+		jwtSecret:         []byte(secretStr),
+		passportVerifyTTL: 180 * time.Second,
+		mux:               http.NewServeMux(),
 	}
 	s.applySavedSettings(context.Background())
 	s.routes()
@@ -146,6 +150,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	s.mux.HandleFunc("GET /api/v1/auth/passport/login", s.handlePassportLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/passport/callback", s.handlePassportCallback)
+	s.mux.HandleFunc("POST /api/v1/auth/passport/bind", s.auth(s.handlePassportBindStart))
+	s.mux.HandleFunc("DELETE /api/v1/auth/passport/bind", s.auth(s.handlePassportUnbind))
 
 	// Protected User Panel routes (strictly scoped to authenticated user)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.auth(s.handleMe))
@@ -211,10 +219,12 @@ func (s *Server) routes() {
 // --- Session Auth ---
 
 type sessionPayload struct {
-	UID  string `json:"id,omitempty"`
-	User string `json:"u"`
-	Role string `json:"r,omitempty"`
-	Exp  int64  `json:"e"`
+	UID     string `json:"id,omitempty"`
+	User    string `json:"u"`
+	Role    string `json:"r,omitempty"`
+	SID     string `json:"sid,omitempty"`
+	AuthVia string `json:"via,omitempty"`
+	Exp     int64  `json:"e"`
 }
 
 func canManageResource(u *store.AdminUser, ownerID string) bool {
@@ -289,7 +299,18 @@ func (s *Server) ensureBucketAccess(w http.ResponseWriter, r *http.Request, u *s
 }
 
 func (s *Server) signToken(u *store.AdminUser) string {
-	p := sessionPayload{UID: u.ID, User: u.Username, Role: u.Role, Exp: time.Now().Add(sessionTTL).Unix()}
+	return s.signSessionToken(u, "", "password")
+}
+
+func (s *Server) signSessionToken(u *store.AdminUser, sid, authVia string) string {
+	p := sessionPayload{
+		UID:     u.ID,
+		User:    u.Username,
+		Role:    u.Role,
+		SID:     sid,
+		AuthVia: authVia,
+		Exp:     time.Now().Add(sessionTTL).Unix(),
+	}
 	raw, _ := json.Marshal(p)
 	b64 := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, s.jwtSecret)
@@ -348,6 +369,13 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *store.Admin
 			writeErr(w, http.StatusUnauthorized, "账号不存在、已禁用或会话已失效")
 			return
 		}
+		if p.AuthVia == "passport" {
+			if !s.verifyPassportSession(r, p, u) {
+				clearCookie(w, sessionCookieName)
+				writeErr(w, http.StatusUnauthorized, "MIAOMC Passport 授权已失效，请重新登录")
+				return
+			}
+		}
 		next(w, r, u)
 	}
 }
@@ -373,7 +401,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	username := strings.TrimSpace(req.Username)
 	u, err := s.store.GetAdminUser(r.Context(), username)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)) != nil {
+	if err != nil {
+		s.recordAudit(r, username, "AdminLogin", "", "", http.StatusUnauthorized, 0, "InvalidCredentials")
+		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	if u.PasswordHash == "" {
+		s.recordAudit(r, username, "AdminLogin", "", "", http.StatusUnauthorized, 0, "NoLocalPassword")
+		writeErr(w, http.StatusUnauthorized, "该账号未设置本地密码，请使用 MIAOMC Passport 登录")
+		return
+	}
+	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)) != nil {
 		s.recordAudit(r, username, "AdminLogin", "", "", http.StatusUnauthorized, 0, "InvalidCredentials")
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
@@ -394,11 +432,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 	s.recordAudit(r, u.Username, "AdminLogin", "", "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":           u.ID,
-		"username":     u.Username,
-		"display_name": u.DisplayName,
-		"role":         u.Role,
-		"token":        tok,
+		"id":                    u.ID,
+		"username":              u.Username,
+		"display_name":          u.DisplayName,
+		"role":                  u.Role,
+		"has_password":          u.HasPassword,
+		"passport_subject_id":   u.PassportSubjectID,
+		"passport_subject_type": u.PassportSubjectType,
+		"passport_subject_name": u.PassportSubjectName,
+		"token":                 tok,
 	})
 }
 
@@ -407,26 +449,27 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil {
 		if p, ok := s.verifyToken(c.Value); ok {
 			user = p.User
+			if p.SID != "" {
+				_ = s.store.DeletePassportSession(r.Context(), p.SID)
+			}
 		}
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
+	clearCookie(w, sessionCookieName)
 	s.recordAudit(r, user, "AdminLogout", "", "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, u *store.AdminUser) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":           u.ID,
-		"username":     u.Username,
-		"display_name": u.DisplayName,
-		"role":         u.Role,
-		"version":      s.version,
+		"id":                    u.ID,
+		"username":              u.Username,
+		"display_name":          u.DisplayName,
+		"role":                  u.Role,
+		"has_password":          u.HasPassword,
+		"passport_subject_id":   u.PassportSubjectID,
+		"passport_subject_type": u.PassportSubjectType,
+		"passport_subject_name": u.PassportSubjectName,
+		"version":               s.version,
 	})
 }
 
@@ -442,10 +485,12 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	oldUsername := u.Username
-	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)) != nil {
-		s.recordAudit(r, u.Username, "AdminUpdateProfile", "", "", http.StatusForbidden, 0, "WrongCurrentPassword")
-		writeErr(w, http.StatusForbidden, "当前密码不正确")
-		return
+	if u.PasswordHash != "" {
+		if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)) != nil {
+			s.recordAudit(r, u.Username, "AdminUpdateProfile", "", "", http.StatusForbidden, 0, "WrongCurrentPassword")
+			writeErr(w, http.StatusForbidden, "当前密码不正确")
+			return
+		}
 	}
 
 	newUsername := strings.TrimSpace(req.NewUsername)
@@ -487,7 +532,15 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 
-	tok := s.signToken(u)
+	authVia := "password"
+	sid := ""
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		if p, ok := s.verifyToken(c.Value); ok && p.AuthVia == "passport" {
+			authVia = "passport"
+			sid = p.SID
+		}
+	}
+	tok := s.signSessionToken(u, sid, authVia)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    tok,
@@ -505,11 +558,15 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, u *
 	}
 	s.recordAudit(r, u.Username, "AdminUpdateProfile", "", detail, http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":           u.ID,
-		"username":     u.Username,
-		"display_name": u.DisplayName,
-		"role":         u.Role,
-		"token":        tok,
+		"id":                    u.ID,
+		"username":              u.Username,
+		"display_name":          u.DisplayName,
+		"role":                  u.Role,
+		"has_password":          u.HasPassword,
+		"passport_subject_id":   u.PassportSubjectID,
+		"passport_subject_type": u.PassportSubjectType,
+		"passport_subject_name": u.PassportSubjectName,
+		"token":                 tok,
 	})
 }
 
@@ -1287,28 +1344,43 @@ func (s *Server) handleExplorerDelete(w http.ResponseWriter, r *http.Request, u 
 
 // --- Settings ---
 
-func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request, _ *store.AdminUser) {
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	region, domains, corsOrigins := s.s3Srv.RuntimeSettings()
-	writeJSON(w, http.StatusOK, map[string]any{
+	pcfg := s.passportConfig(r.Context())
+	resp := map[string]any{
 		"s3_region":            region,
 		"s3_base_domains":      domains,
 		"cors_allowed_origins": corsOrigins,
 		"allow_registration":   s.allowRegistration(r),
+		"passport_enabled":     pcfg.IsReady(),
 		"s3_listen":            s.cfg.S3Listen,
 		"webdav_listen":        s.cfg.WebDAVListen,
 		"sftp_listen":          s.cfg.SFTPListen,
 		"admin_listen":         s.cfg.AdminListen,
 		"db_driver":            s.store.Driver(),
 		"multipart_store":      s.multipartStore,
-	})
+	}
+	if u.Role == "admin" {
+		resp["passport_enabled"] = pcfg.Enabled
+		resp["passport_base_url"] = pcfg.NormalizedBaseURL()
+		resp["passport_app_id"] = pcfg.AppID
+		resp["passport_callback_url"] = pcfg.CallbackURL
+		resp["passport_secret_configured"] = pcfg.AppSecret != ""
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var req struct {
-		S3Region           string   `json:"s3_region"`
-		S3BaseDomains      []string `json:"s3_base_domains"`
-		CORSAllowedOrigins []string `json:"cors_allowed_origins"`
-		AllowRegistration  *bool    `json:"allow_registration"`
+		S3Region            string   `json:"s3_region"`
+		S3BaseDomains       []string `json:"s3_base_domains"`
+		CORSAllowedOrigins  []string `json:"cors_allowed_origins"`
+		AllowRegistration   *bool    `json:"allow_registration"`
+		PassportEnabled     *bool    `json:"passport_enabled"`
+		PassportBaseURL     *string  `json:"passport_base_url"`
+		PassportAppID       *string  `json:"passport_app_id"`
+		PassportAppSecret   *string  `json:"passport_app_secret"`
+		PassportCallbackURL *string  `json:"passport_callback_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -1333,14 +1405,39 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 		}
 		_ = s.store.SetSetting(r.Context(), settingAllowRegistration, val)
 	}
+	if req.PassportEnabled != nil {
+		val := "false"
+		if *req.PassportEnabled {
+			val = "true"
+		}
+		_ = s.store.SetSetting(r.Context(), settingPassportEnabled, val)
+	}
+	if req.PassportBaseURL != nil {
+		_ = s.store.SetSetting(r.Context(), settingPassportBaseURL, strings.TrimRight(strings.TrimSpace(*req.PassportBaseURL), "/"))
+	}
+	if req.PassportAppID != nil {
+		_ = s.store.SetSetting(r.Context(), settingPassportAppID, strings.TrimSpace(*req.PassportAppID))
+	}
+	if req.PassportAppSecret != nil && strings.TrimSpace(*req.PassportAppSecret) != "" {
+		_ = s.store.SetSetting(r.Context(), settingPassportAppSecret, strings.TrimSpace(*req.PassportAppSecret))
+	}
+	if req.PassportCallbackURL != nil {
+		_ = s.store.SetSetting(r.Context(), settingPassportCallbackURL, strings.TrimRight(strings.TrimSpace(*req.PassportCallbackURL), "/"))
+	}
 
 	s.s3Srv.UpdateRuntimeSettings(region, domains, corsOrigins)
 	s.recordAudit(r, u.Username, "UpdateSettings", region, strings.Join(domains, ","), http.StatusOK, 0, "")
+	pcfg := s.passportConfig(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"s3_region":            region,
-		"s3_base_domains":      domains,
-		"cors_allowed_origins": corsOrigins,
-		"allow_registration":   s.allowRegistration(r),
+		"s3_region":                  region,
+		"s3_base_domains":            domains,
+		"cors_allowed_origins":       corsOrigins,
+		"allow_registration":         s.allowRegistration(r),
+		"passport_enabled":           pcfg.Enabled,
+		"passport_base_url":          pcfg.NormalizedBaseURL(),
+		"passport_app_id":            pcfg.AppID,
+		"passport_callback_url":      pcfg.CallbackURL,
+		"passport_secret_configured": pcfg.AppSecret != "",
 	})
 }
 

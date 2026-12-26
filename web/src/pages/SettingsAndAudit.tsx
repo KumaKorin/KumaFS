@@ -22,6 +22,8 @@ import {
 } from '@mui/material';
 import AdminPanelSettingsRoundedIcon from '@mui/icons-material/AdminPanelSettingsRounded';
 import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded';
+import VerifiedUserRoundedIcon from '@mui/icons-material/VerifiedUserRounded';
+import LinkOffRoundedIcon from '@mui/icons-material/LinkOffRounded';
 import { api, AuditLog, AuthUser, formatBytes, SettingsData } from '../api';
 
 interface Props {
@@ -102,6 +104,10 @@ export default function SettingsAndAudit({ notify, user, onUserUpdated, onSwitch
         username: res.username,
         display_name: res.display_name,
         role: res.role,
+        has_password: res.has_password,
+        passport_subject_id: res.passport_subject_id,
+        passport_subject_type: res.passport_subject_type,
+        passport_subject_name: res.passport_subject_name,
         version: user.version,
       });
       notify(`账号信息已更新（${res.username}）`, 'success');
@@ -111,6 +117,33 @@ export default function SettingsAndAudit({ notify, user, onUserUpdated, onSwitch
     }
   };
 
+  const startPassportBind = async () => {
+    try {
+      const res = await api.passportBindStart();
+      window.location.href = res.redirect_to;
+    } catch (e: any) {
+      notify(e.message, 'error');
+    }
+  };
+
+  const unbindPassport = async () => {
+    if (!window.confirm('确定解除 MIAOMC Passport 绑定吗？解除后将仅能使用本地密码登录。')) return;
+    try {
+      await api.passportUnbind();
+      onUserUpdated({
+        ...user,
+        passport_subject_id: '',
+        passport_subject_type: '',
+        passport_subject_name: '',
+      });
+      notify('已解除 MIAOMC Passport 绑定', 'success');
+      await loadAudit();
+    } catch (e: any) {
+      notify(e.message, 'error');
+    }
+  };
+
+  const hasPassword = user.has_password !== false;
   const protoChipSx = (proto: string) => {
     const p = proto.toLowerCase();
     if (p === 'admin') return { bgcolor: md3.tertiaryContainer, color: md3.onTertiaryContainer };
@@ -122,7 +155,7 @@ export default function SettingsAndAudit({ notify, user, onUserUpdated, onSwitch
     newUsername.trim() !== user.username ||
     displayName.trim() !== (user.display_name || '') ||
     newPwd.length >= 6;
-  const canSaveProfile = Boolean(curPwd) && newUsername.trim().length >= 2 && profileChanged;
+  const canSaveProfile = (!hasPassword || Boolean(curPwd)) && newUsername.trim().length >= 2 && profileChanged;
 
   return (
     <Stack spacing={3}>
@@ -168,17 +201,19 @@ export default function SettingsAndAudit({ notify, user, onUserUpdated, onSwitch
                     onChange={(e) => setDisplayName(e.target.value)}
                   />
                 </Box>
+                {hasPassword && (
+                  <TextField
+                    size="small"
+                    type="password"
+                    label="当前密码（验证身份）"
+                    value={curPwd}
+                    onChange={(e) => setCurPwd(e.target.value)}
+                  />
+                )}
                 <TextField
                   size="small"
                   type="password"
-                  label="当前密码（验证身份）"
-                  value={curPwd}
-                  onChange={(e) => setCurPwd(e.target.value)}
-                />
-                <TextField
-                  size="small"
-                  type="password"
-                  label="新密码（留空则不修改密码）"
+                  label={hasPassword ? '新密码（留空则不修改密码）' : '设置本地登录密码（至少 6 位，设置后可解绑 Passport）'}
                   value={newPwd}
                   onChange={(e) => setNewPwd(e.target.value)}
                 />
@@ -191,6 +226,47 @@ export default function SettingsAndAudit({ notify, user, onUserUpdated, onSwitch
                 >
                   保存账号修改
                 </Button>
+
+                <Box sx={{ pt: 1.5, borderTop: `1px solid ${theme.palette.divider}` }}>
+                  <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      <VerifiedUserRoundedIcon fontSize="small" color={user.passport_subject_id ? 'success' : 'action'} />
+                      <Typography variant="subtitle2">MIAOMC Passport</Typography>
+                      {user.passport_subject_id && (
+                        <Chip
+                          size="small"
+                          label={`已绑定: ${user.passport_subject_name || user.passport_subject_id}`}
+                          sx={{ bgcolor: md3.successContainer, color: md3.onSuccessContainer }}
+                        />
+                      )}
+                    </Stack>
+                    {user.passport_subject_id ? (
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        color="error"
+                        startIcon={<LinkOffRoundedIcon />}
+                        disabled={!hasPassword}
+                        onClick={unbindPassport}
+                      >
+                        解除绑定
+                      </Button>
+                    ) : info?.passport_enabled ? (
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        startIcon={<VerifiedUserRoundedIcon />}
+                        onClick={startPassportBind}
+                      >
+                        绑定账号
+                      </Button>
+                    ) : (
+                      <Typography variant="caption" color="text.secondary">
+                        未启用
+                      </Typography>
+                    )}
+                  </Stack>
+                </Box>
               </Stack>
             </CardContent>
           </Card>
