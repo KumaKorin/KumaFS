@@ -133,7 +133,7 @@ type tomlStorageConfig struct {
 // DefaultConfig returns sensible defaults for KumaFS.
 func DefaultConfig() *Config {
 	return &Config{
-		AdminListen:        ":9090",
+		AdminListen:        ":6767",
 		S3Listen:           ":9000",
 		WebDAVListen:       ":9001",
 		SFTPListen:         ":2022",

@@ -7,7 +7,7 @@
 - **S3 兼容网关（`:9000`）**：**原生同时支持 Virtual-Hosted Style (`<bucket>.s3.domain.com`) 与 Path-Style (`s3.domain.com/<bucket>`)**；完整支持 AWS SigV4 Header + Presigned URL、`aws-chunked`、`PutBucketCors` + `OPTIONS`、`Range` 206、`If-Match` / `If-None-Match`（304/412）、`encoding-type=url`、`CopyObject`、`DeleteObjects`，以及有界本地临时盘滑动窗口分片上传。
 - **WebDAV 服务（`:9001`）**：共享虚拟 Bucket 与 RBAC 权限，支持流式 Range 读取与临时盘限额缓冲写入。
 - **SFTP / SSH 服务（`:2022`）**：内置 Ed25519 Host Key，支持密码与 OpenSSH 公钥无密登录。
-- **WebAdmin 控制台（`:9090`）**：采用 **Material 3 Expressive** 设计语言（浅色/深色模式、弹性卡片悬停微交互与骨架屏），`go:embed` 进单二进制，并拆分为双面板：
+- **WebAdmin 控制台（`:6767`）**：采用 **Material 3 Expressive** 设计语言（浅色/深色模式、弹性卡片悬停微交互与骨架屏），`go:embed` 进单二进制，并拆分为双面板：
   - **用户面板**：总览监控（协议状态、DB / 分片元数据引擎、流量、缓冲池水位、在途传输）、存储通道（按 `provider` 自动筛选去重核心参数、连通性测试、OAuth2 向导、导入 `rclone.conf`）、虚拟挂载（Bucket ↔ Channel + SubPath、只读开关、Cloudreve CORS 一键模板）、访问凭证 & RBAC（跨协议密钥、Bucket 下拉选择、SSH 公钥、一键接入配置抽屉）、文件浏览（Explorer）、账号与审计（个人资料/密码修改、Passport 绑定与个人审计日志）。
   - **管理后台**（仅管理员可见）：全局概览、账号管理（搜索、角色管理、启停并同步吊销协议权限、级联删除）、全站资源治理（按账号筛选，不回显密钥明文）、系统设置（S3 虚拟域名热配置、自助注册开关、MIAOMC Passport 热配置）与全站分页审计日志。
 
@@ -47,7 +47,7 @@
 docker compose up -d --build
 ```
 访问：
-- **WebAdmin**：`http://<server>:9090`（首次访问直接注册首个管理员账号）
+- **WebAdmin**：`http://<server>:6767`（首次访问直接注册首个管理员账号）
 - **S3 网关**：`http://<server>:9000`
 - **WebDAV**：`http://<server>:9001`
 - **SFTP**：`sftp -P 2022 <AccessKey>@<server>`

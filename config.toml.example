@@ -2,7 +2,7 @@
 # Environment variables take precedence over this file.
 
 [server]
-admin_listen = ":9090"
+admin_listen = ":6767"
 s3_listen = ":9000"
 webdav_listen = ":9001"
 sftp_listen = ":2022"

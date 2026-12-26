@@ -22,6 +22,6 @@ RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /data
 COPY --from=go-builder /kumafs /usr/local/bin/kumafs
 
-EXPOSE 9090 9000 9001 2022
+EXPOSE 6767 9000 9001 2022
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/kumafs", "serve"]

@@ -4,7 +4,7 @@ services:
     container_name: kumafs
     restart: unless-stopped
     ports:
-      - "9090:9090" # WebAdmin (Material 3 Expressive)
+      - "6767:6767" # WebAdmin (Material 3 Expressive)
       - "9000:9000" # S3 Gateway (Virtual-Hosted + Path-Style)
       - "9001:9001" # WebDAV
       - "2022:2022" # SFTP / SSH

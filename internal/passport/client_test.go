@@ -147,7 +147,7 @@ func TestPassportHMACSigningAndEndpoints(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	tkt, err := client.GenerateTicket(ctx, "http://127.0.0.1:9090/api/v1/auth/passport/callback")
+	tkt, err := client.GenerateTicket(ctx, "http://127.0.0.1:6767/api/v1/auth/passport/callback")
 	if err != nil || tkt.Ticket != "tkt-1" {
 		t.Fatalf("GenerateTicket failed: %+v err=%v", tkt, err)
 	}
