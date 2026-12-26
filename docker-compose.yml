@@ -1,0 +1,27 @@
+services:
+  kumafs:
+    build: .
+    container_name: kumafs
+    restart: unless-stopped
+    ports:
+      - "9090:9090" # WebAdmin (Material Design 3)
+      - "9000:9000" # S3 Gateway (Virtual-Hosted + Path-Style)
+      - "9001:9001" # WebDAV
+      - "2022:2022" # SFTP / SSH
+    environment:
+      - DATA_DIR=/data
+      - ADMIN_USER=admin
+      - ADMIN_PASSWORD=change-me-strong-password
+      - S3_BASE_DOMAINS=s3.example.com
+      - TEMP_SOFT_LIMIT=16GiB
+      - TEMP_HARD_LIMIT=18GiB
+      # 可选：切换 MySQL 主数据库
+      # - DB_DRIVER=mysql
+      # - DB_DSN=kumafs:secret@tcp(mysql:3306)/kumafs?parseTime=true&charset=utf8mb4
+      # 可选：启用 Redis 存储分片元数据（仅元数据，文件本体仍在临时盘）
+      # - REDIS_ENABLED=true
+      # - REDIS_ADDR=redis:6379
+    volumes:
+      - ./data:/data
+      # 可选：挂载自定义 config.toml
+      # - ./config.toml:/data/config.toml:ro

@@ -1,0 +1,755 @@
+package backend
+
+import (
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/config/configfile"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/walk"
+
+	"kumafs/internal/store"
+)
+
+var (
+	ErrNotFound     = errors.New("object or directory not found")
+	ErrIsDir        = errors.New("path is a directory")
+	ErrInvalidRange = errors.New("requested range not satisfiable")
+)
+
+// EntryMeta is the normalized metadata returned for any rclone object or directory.
+type EntryMeta struct {
+	Key          string    `json:"key"`  // relative path within the mounted fs
+	Name         string    `json:"name"` // base file or directory name
+	IsDir        bool      `json:"is_dir"`
+	Size         int64     `json:"size"`
+	ETag         string    `json:"etag"`
+	ContentType  string    `json:"content_type"`
+	LastModified time.Time `json:"last_modified"`
+}
+
+// Manager wraps embedded rclone backend lifecycle, caching, config sync, and unified file operations.
+type Manager struct {
+	store   *store.Store
+	quota   *store.DiskQuota
+	tempDir string
+	logger  *slog.Logger
+
+	mu      sync.RWMutex
+	fsCache map[string]fs.Fs
+}
+
+func NewManager(rcloneConfPath, tempDir string, st *store.Store, quota *store.DiskQuota, logger *slog.Logger) (*Manager, error) {
+	if err := os.MkdirAll(filepath.Dir(rcloneConfPath), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(tempDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := config.SetConfigPath(rcloneConfPath); err != nil {
+		return nil, fmt.Errorf("set rclone config path: %w", err)
+	}
+	configfile.Install()
+	_ = config.Data().Load()
+
+	// Silence noisy internal defaults; our gateway owns structured logging.
+	ci := fs.GetConfig(context.Background())
+	ci.UseServerModTime = true
+	ci.LowLevelRetries = 5
+
+	m := &Manager{
+		store:   st,
+		quota:   quota,
+		tempDir: tempDir,
+		logger:  logger,
+		fsCache: make(map[string]fs.Fs),
+	}
+	if err := m.SyncRcloneConfig(context.Background()); err != nil {
+		logger.Warn("initial rclone config sync warning", "err", err)
+	}
+	return m, nil
+}
+
+// SyncRcloneConfig writes all enabled SQLite channels into rclone's config data so meta-backends
+// (union, crypt, alias) can reference other channels as `<channelName>:<path>`.
+func (m *Manager) SyncRcloneConfig(ctx context.Context) error {
+	channels, err := m.store.ListChannels(ctx)
+	if err != nil {
+		return err
+	}
+	data := config.Data()
+	existing := make(map[string]bool)
+	for _, name := range data.GetSectionList() {
+		existing[name] = true
+	}
+
+	active := make(map[string]bool, len(channels))
+	for _, ch := range channels {
+		active[ch.Name] = true
+		pwOpts := PasswordOptionNames(ch.Provider)
+		data.SetValue(ch.Name, "type", ch.Provider)
+		for k, v := range ch.Config {
+			if k == "type" {
+				continue
+			}
+			val := v
+			if pwOpts[k] && val != "" {
+				val = ObscureValue(val)
+			}
+			data.SetValue(ch.Name, k, val)
+		}
+		// Remove stale keys that are no longer in ch.Config
+		for _, k := range data.GetKeyList(ch.Name) {
+			if k == "type" {
+				continue
+			}
+			if _, ok := ch.Config[k]; !ok {
+				data.DeleteKey(ch.Name, k)
+			}
+		}
+	}
+	for name := range existing {
+		if !active[name] {
+			data.DeleteSection(name)
+		}
+	}
+	return data.Save()
+}
+
+// InvalidateChannel clears cached fs.Fs instances for a channel and re-syncs rclone.conf.
+func (m *Manager) InvalidateChannel(channelID string) {
+	m.mu.Lock()
+	prefix := channelID + "|"
+	for k := range m.fsCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.fsCache, k)
+		}
+	}
+	m.mu.Unlock()
+	_ = m.SyncRcloneConfig(context.Background())
+}
+
+// InvalidateAll clears the entire fs.Fs cache.
+func (m *Manager) InvalidateAll() {
+	m.mu.Lock()
+	m.fsCache = make(map[string]fs.Fs)
+	m.mu.Unlock()
+}
+
+// GetFs returns a cached or freshly instantiated rclone fs.Fs for a Channel + subPath.
+// Calling ri.NewFs directly bypasses Windows drive-letter colon ambiguity in fs.NewFs("name:P:\\path").
+func (m *Manager) GetFs(ctx context.Context, ch *store.Channel, subPath string, autoCreate bool) (fs.Fs, error) {
+	normSub := NormalizeRelPath(subPath)
+	cacheKey := ch.ID + "|" + normSub
+
+	m.mu.RLock()
+	cached, ok := m.fsCache[cacheKey]
+	m.mu.RUnlock()
+	if ok {
+		return cached, nil
+	}
+
+	f, err := m.instantiateFs(ctx, ch, normSub, autoCreate, true)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	m.fsCache[cacheKey] = f
+	m.mu.Unlock()
+	return f, nil
+}
+
+func (m *Manager) instantiateFs(ctx context.Context, ch *store.Channel, subPath string, autoCreate, persistUpdates bool) (fs.Fs, error) {
+	ri, err := fs.Find(ch.Provider)
+	if err != nil {
+		return nil, fmt.Errorf("unknown provider %q: %w", ch.Provider, err)
+	}
+
+	fullRoot := joinProviderRoot(ch.Provider, ch.RootPath, subPath)
+	if ch.Provider == "local" && fullRoot != "" && autoCreate {
+		if err := os.MkdirAll(fullRoot, 0o755); err != nil {
+			return nil, fmt.Errorf("create local mount directory %q: %w", fullRoot, err)
+		}
+	}
+
+	var mapper configmap.Mapper
+	if persistUpdates {
+		mapper = newSQLMapper(ch, m.store, m.logger, func(id, key, val string) {
+			// Keep rclone.conf synchronized when OAuth tokens refresh.
+			if key == "token" {
+				config.Data().SetValue(ch.Name, key, val)
+				_ = config.Data().Save()
+			}
+		})
+	} else {
+		mapper = newSQLMapper(ch, nil, m.logger, nil)
+	}
+
+	// Build configmap.Simple overlay wrapped with default options from ri.Options.
+	cfgMap := buildConfigMap(ri, mapper)
+	f, err := ri.NewFs(ctx, ch.Name, fullRoot, cfgMap)
+	if err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) && autoCreate && ch.Provider != "http" {
+			// Try opening parent and making dir, or just return if backend doesn't support it.
+			baseFs, berr := ri.NewFs(ctx, ch.Name, joinProviderRoot(ch.Provider, ch.RootPath, ""), cfgMap)
+			if berr == nil && subPath != "" {
+				if mkErr := baseFs.Mkdir(ctx, subPath); mkErr == nil {
+					f, err = ri.NewFs(ctx, ch.Name, fullRoot, cfgMap)
+				}
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("init backend %s (%s): %w", ch.Name, ch.Provider, err)
+		}
+	}
+	return f, nil
+}
+
+func buildConfigMap(ri *fs.RegInfo, primary configmap.Mapper) *configmap.Map {
+	defaults := configmap.Simple{}
+	for _, opt := range ri.Options {
+		if opt.Default != nil {
+			// Only populate non-empty defaults to avoid overriding backend dynamic behavior.
+			s := fmt.Sprint(opt.Default)
+			if s != "" && s != "[]" && s != "<nil>" {
+				defaults[opt.Name] = s
+			}
+		}
+	}
+	var m configmap.Map
+	m.AddGetter(primary, configmap.PriorityNormal)
+	m.AddGetter(defaults, configmap.PriorityDefault)
+	m.AddSetter(primary)
+	return &m
+}
+
+func joinProviderRoot(provider, rootPath, subPath string) string {
+	subPath = NormalizeRelPath(subPath)
+	if provider == "local" {
+		base := strings.TrimSpace(rootPath)
+		if base == "" {
+			base = "."
+		}
+		if subPath == "" {
+			return filepath.Clean(base)
+		}
+		return filepath.Join(base, filepath.FromSlash(subPath))
+	}
+	base := strings.Trim(strings.ReplaceAll(strings.TrimSpace(rootPath), "\\", "/"), "/")
+	if base == "" {
+		return subPath
+	}
+	if subPath == "" {
+		return base
+	}
+	return path.Join(base, subPath)
+}
+
+// NormalizeRelPath cleans a virtual key or sub-path into a forward-slash relative path without leading slash.
+func NormalizeRelPath(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if p == "" || p == "/" || p == "." {
+		return ""
+	}
+	cleaned := path.Clean("/" + p)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+// TestChannel verifies connectivity to a Channel by listing its root directory.
+func (m *Manager) TestChannel(ctx context.Context, ch *store.Channel) (latency time.Duration, entryCount int, err error) {
+	testCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	// Ensure rclone config knows about existing channels if testing union/crypt/alias.
+	start := time.Now()
+	f, err := m.instantiateFs(testCtx, ch, "", ch.Provider == "local", false)
+	if err != nil {
+		return time.Since(start), 0, err
+	}
+	entries, err := f.List(testCtx, "")
+	latency = time.Since(start)
+	if err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			return latency, 0, nil
+		}
+		return latency, 0, err
+	}
+	return latency, len(entries), nil
+}
+
+// Stat returns metadata for a file or directory relative to f.
+func (m *Manager) Stat(ctx context.Context, f fs.Fs, relPath string) (*EntryMeta, error) {
+	relPath = NormalizeRelPath(relPath)
+	if relPath == "" {
+		return &EntryMeta{
+			Key:          "",
+			Name:         "",
+			IsDir:        true,
+			LastModified: time.Now().UTC(),
+		}, nil
+	}
+
+	obj, err := f.NewObject(ctx, relPath)
+	if err == nil {
+		return objectToMeta(ctx, obj), nil
+	}
+	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
+		return nil, err
+	}
+
+	// Check if relPath is a directory by listing its parent directory.
+	parentDir := path.Dir(relPath)
+	if parentDir == "." {
+		parentDir = ""
+	}
+	baseName := path.Base(relPath)
+	entries, lerr := f.List(ctx, parentDir)
+	if lerr != nil {
+		if errors.Is(lerr, fs.ErrorDirNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, lerr
+	}
+	for _, entry := range entries {
+		if dir, ok := entry.(fs.Directory); ok {
+			if path.Base(dir.Remote()) == baseName {
+				return dirToMeta(dir), nil
+			}
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// List lists immediate entries in a directory relative to f.
+func (m *Manager) List(ctx context.Context, f fs.Fs, dirPath string) ([]*EntryMeta, error) {
+	dirPath = NormalizeRelPath(dirPath)
+	entries, err := f.List(ctx, dirPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			return []*EntryMeta{}, nil
+		}
+		return nil, err
+	}
+	out := make([]*EntryMeta, 0, len(entries))
+	for _, e := range entries {
+		switch v := e.(type) {
+		case fs.Object:
+			out = append(out, objectToMeta(ctx, v))
+		case fs.Directory:
+			out = append(out, dirToMeta(v))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+// ListRecursive powers S3 ListObjects / ListObjectsV2.
+// When delimiter == "/", it performs a single directory listing call at the prefix directory boundary.
+func (m *Manager) ListRecursive(ctx context.Context, f fs.Fs, prefix, delimiter string) (objects []*EntryMeta, commonPrefixes []string, err error) {
+	prefix = strings.TrimPrefix(strings.ReplaceAll(prefix, "\\", "/"), "/")
+
+	if delimiter == "/" {
+		baseDir := ""
+		if idx := strings.LastIndexByte(prefix, '/'); idx >= 0 {
+			baseDir = prefix[:idx]
+		}
+		entries, lerr := f.List(ctx, baseDir)
+		if lerr != nil {
+			if errors.Is(lerr, fs.ErrorDirNotFound) {
+				return nil, nil, nil
+			}
+			return nil, nil, lerr
+		}
+		cpSet := make(map[string]struct{})
+		for _, e := range entries {
+			switch v := e.(type) {
+			case fs.Object:
+				k := strings.TrimPrefix(v.Remote(), "/")
+				if prefix == "" || strings.HasPrefix(k, prefix) {
+					objects = append(objects, objectToMeta(ctx, v))
+				}
+			case fs.Directory:
+				cp := strings.TrimSuffix(strings.TrimPrefix(v.Remote(), "/"), "/") + "/"
+				if prefix == "" || strings.HasPrefix(cp, prefix) {
+					if _, exists := cpSet[cp]; !exists {
+						cpSet[cp] = struct{}{}
+						commonPrefixes = append(commonPrefixes, cp)
+					}
+				}
+			}
+		}
+		sort.Slice(objects, func(i, j int) bool { return objects[i].Key < objects[j].Key })
+		sort.Strings(commonPrefixes)
+		return objects, commonPrefixes, nil
+	}
+
+	// Recursive listing (delimiter == "" or custom delimiter)
+	baseDir := ""
+	if idx := strings.LastIndexByte(prefix, '/'); idx >= 0 {
+		baseDir = prefix[:idx]
+	}
+
+	cpSet := make(map[string]struct{})
+	var mu sync.Mutex
+	werr := walk.ListR(ctx, f, baseDir, false, -1, walk.ListAll, func(entries fs.DirEntries) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range entries {
+			obj, ok := e.(fs.Object)
+			if !ok {
+				continue
+			}
+			k := strings.TrimPrefix(obj.Remote(), "/")
+			if prefix != "" && !strings.HasPrefix(k, prefix) {
+				continue
+			}
+			if delimiter != "" {
+				rest := strings.TrimPrefix(k, prefix)
+				if idx := strings.Index(rest, delimiter); idx >= 0 {
+					cp := prefix + rest[:idx+len(delimiter)]
+					if _, exists := cpSet[cp]; !exists {
+						cpSet[cp] = struct{}{}
+						commonPrefixes = append(commonPrefixes, cp)
+					}
+					continue
+				}
+			}
+			objects = append(objects, objectToMeta(ctx, obj))
+		}
+		return nil
+	})
+	if werr != nil && !errors.Is(werr, fs.ErrorDirNotFound) {
+		return nil, nil, werr
+	}
+	sort.Slice(objects, func(i, j int) bool { return objects[i].Key < objects[j].Key })
+	sort.Strings(commonPrefixes)
+	return objects, commonPrefixes, nil
+}
+
+// OpenStream opens an object for reading, optionally restricted to a byte range [rangeStart, rangeEnd].
+// Pass rangeStart = -1 and rangeEnd = -1 for a full download.
+func (m *Manager) OpenStream(ctx context.Context, f fs.Fs, relPath string, rangeStart, rangeEnd int64) (rc io.ReadCloser, meta *EntryMeta, isPartial bool, contentRange string, length int64, err error) {
+	relPath = NormalizeRelPath(relPath)
+	obj, err := f.NewObject(ctx, relPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrorObjectNotFound) {
+			return nil, nil, false, "", 0, ErrNotFound
+		}
+		if errors.Is(err, fs.ErrorIsDir) {
+			return nil, nil, false, "", 0, ErrIsDir
+		}
+		return nil, nil, false, "", 0, err
+	}
+
+	meta = objectToMeta(ctx, obj)
+	total := meta.Size
+
+	if rangeStart >= 0 || rangeEnd >= 0 {
+		start := rangeStart
+		end := rangeEnd
+		if start < 0 && end >= 0 {
+			// Suffix range (last N bytes)
+			if end == 0 {
+				return nil, meta, false, "", 0, ErrInvalidRange
+			}
+			start = total - end
+			if start < 0 {
+				start = 0
+			}
+			end = total - 1
+		} else {
+			if start >= total {
+				return nil, meta, false, "", 0, ErrInvalidRange
+			}
+			if end < 0 || end >= total {
+				end = total - 1
+			}
+			if end < start {
+				return nil, meta, false, "", 0, ErrInvalidRange
+			}
+		}
+
+		opt := fs.RangeOption{Start: start, End: end}
+		rc, err = obj.Open(ctx, &opt)
+		if err != nil {
+			return nil, nil, false, "", 0, err
+		}
+		cr := fmt.Sprintf("bytes %d-%d/%d", start, end, total)
+		return rc, meta, true, cr, end - start + 1, nil
+	}
+
+	rc, err = obj.Open(ctx)
+	if err != nil {
+		return nil, nil, false, "", 0, err
+	}
+	return rc, meta, false, "", total, nil
+}
+
+// CanStreamUnknownSize reports whether f supports streaming uploads with unknown Content-Length (size == -1).
+func (m *Manager) CanStreamUnknownSize(f fs.Fs) bool {
+	return f.Features().PutStream != nil
+}
+
+// PutStream writes an object stream to f, computing MD5 ETag on the fly.
+// If size < 0 and the backend lacks PutStream, it spools cleanly to TempDir under DiskQuota.
+func (m *Manager) PutStream(ctx context.Context, f fs.Fs, relPath string, r io.Reader, size int64, _ string, modTime time.Time) (*EntryMeta, string, error) {
+	relPath = NormalizeRelPath(relPath)
+	if relPath == "" {
+		return nil, "", ErrIsDir
+	}
+	if modTime.IsZero() {
+		modTime = time.Now().UTC()
+	}
+
+	hasher := md5.New()
+	tr := io.TeeReader(r, hasher)
+
+	if size >= 0 {
+		srcInfo := object.NewStaticObjectInfo(relPath, modTime, size, true, nil, f)
+		obj, err := f.Put(ctx, tr, srcInfo)
+		if err != nil {
+			return nil, "", err
+		}
+		etag := hex.EncodeToString(hasher.Sum(nil))
+		meta := objectToMeta(ctx, obj)
+		if meta.ETag == "" {
+			meta.ETag = etag
+		}
+		return meta, etag, nil
+	}
+
+	// Unknown length: prefer native PutStream
+	if putStream := f.Features().PutStream; putStream != nil {
+		srcInfo := object.NewStaticObjectInfo(relPath, modTime, -1, true, nil, f)
+		obj, err := putStream(ctx, tr, srcInfo)
+		if err != nil {
+			return nil, "", err
+		}
+		etag := hex.EncodeToString(hasher.Sum(nil))
+		meta := objectToMeta(ctx, obj)
+		if meta.ETag == "" {
+			meta.ETag = etag
+		}
+		return meta, etag, nil
+	}
+
+	// Fallback: bounded temp spool file so we can supply exact size to f.Put
+	tmpPath := filepath.Join(m.tempDir, "put-"+uuid.NewString()+".tmp")
+	const initialReserve = 8 * 1024 * 1024
+	if err := m.quota.Reserve(ctx, initialReserve, 30*time.Second); err != nil {
+		return nil, "", err
+	}
+	tf, err := os.Create(tmpPath)
+	if err != nil {
+		m.quota.Release(initialReserve)
+		return nil, "", err
+	}
+	written, copyErr := io.Copy(tf, tr)
+	if copyErr != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmpPath)
+		m.quota.Release(initialReserve)
+		return nil, "", copyErr
+	}
+	m.quota.Adjust(written - initialReserve)
+	defer func() {
+		_ = tf.Close()
+		_ = os.Remove(tmpPath)
+		m.quota.Release(written)
+	}()
+
+	if _, err := tf.Seek(0, io.SeekStart); err != nil {
+		return nil, "", err
+	}
+	srcInfo := object.NewStaticObjectInfo(relPath, modTime, written, true, nil, f)
+	obj, err := f.Put(ctx, tf, srcInfo)
+	if err != nil {
+		return nil, "", err
+	}
+	etag := hex.EncodeToString(hasher.Sum(nil))
+	meta := objectToMeta(ctx, obj)
+	if meta.ETag == "" {
+		meta.ETag = etag
+	}
+	return meta, etag, nil
+}
+
+// Mkdir creates a directory at dirPath relative to f.
+func (m *Manager) Mkdir(ctx context.Context, f fs.Fs, dirPath string) error {
+	dirPath = NormalizeRelPath(dirPath)
+	return f.Mkdir(ctx, dirPath)
+}
+
+// DeleteObject deletes a single file. If idempotent is true, missing objects return nil.
+func (m *Manager) DeleteObject(ctx context.Context, f fs.Fs, relPath string, idempotent bool) error {
+	relPath = NormalizeRelPath(relPath)
+	obj, err := f.NewObject(ctx, relPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrorObjectNotFound) {
+			if idempotent {
+				return nil
+			}
+			return ErrNotFound
+		}
+		if errors.Is(err, fs.ErrorIsDir) {
+			return ErrIsDir
+		}
+		return err
+	}
+	return obj.Remove(ctx)
+}
+
+// RemoveAll deletes a file or recursively removes a directory.
+func (m *Manager) RemoveAll(ctx context.Context, f fs.Fs, relPath string) error {
+	relPath = NormalizeRelPath(relPath)
+	if relPath == "" {
+		return errors.New("cannot delete mount root")
+	}
+	obj, err := f.NewObject(ctx, relPath)
+	if err == nil {
+		return obj.Remove(ctx)
+	}
+	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
+		return err
+	}
+	if err := operations.Purge(ctx, f, relPath); err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+// CopyObject copies an object between two fs.Fs instances (server-side copy when supported).
+func (m *Manager) CopyObject(ctx context.Context, srcFs fs.Fs, srcRel string, dstFs fs.Fs, dstRel string) (*EntryMeta, error) {
+	srcRel = NormalizeRelPath(srcRel)
+	dstRel = NormalizeRelPath(dstRel)
+	srcObj, err := srcFs.NewObject(ctx, srcRel)
+	if err != nil {
+		if errors.Is(err, fs.ErrorObjectNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	dstObj, err := operations.Copy(ctx, dstFs, nil, dstRel, srcObj)
+	if err != nil {
+		return nil, err
+	}
+	return objectToMeta(ctx, dstObj), nil
+}
+
+// Move moves a file or directory from src to dst.
+func (m *Manager) Move(ctx context.Context, srcFs fs.Fs, srcRel string, dstFs fs.Fs, dstRel string) error {
+	srcRel = NormalizeRelPath(srcRel)
+	dstRel = NormalizeRelPath(dstRel)
+	meta, err := m.Stat(ctx, srcFs, srcRel)
+	if err != nil {
+		return err
+	}
+	if !meta.IsDir {
+		srcObj, err := srcFs.NewObject(ctx, srcRel)
+		if err != nil {
+			return err
+		}
+		_, err = operations.Move(ctx, dstFs, nil, dstRel, srcObj)
+		return err
+	}
+	return m.MoveDir(ctx, srcFs, srcRel, dstFs, dstRel)
+}
+
+// MoveDir moves a directory path cleanly between srcFs/srcRel and dstFs/dstRel.
+func (m *Manager) MoveDir(ctx context.Context, srcFs fs.Fs, srcRel string, dstFs fs.Fs, dstRel string) error {
+	srcRel = NormalizeRelPath(srcRel)
+	dstRel = NormalizeRelPath(dstRel)
+	entries, err := m.List(ctx, srcFs, srcRel)
+	if err != nil {
+		return err
+	}
+	if err := dstFs.Mkdir(ctx, dstRel); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		childDst := path.Join(dstRel, e.Name)
+		if e.IsDir {
+			if err := m.MoveDir(ctx, srcFs, e.Key, dstFs, childDst); err != nil {
+				return err
+			}
+		} else {
+			srcObj, oerr := srcFs.NewObject(ctx, e.Key)
+			if oerr != nil {
+				return oerr
+			}
+			if _, merr := operations.Move(ctx, dstFs, nil, childDst, srcObj); merr != nil {
+				return merr
+			}
+		}
+	}
+	return srcFs.Rmdir(ctx, srcRel)
+}
+
+func objectToMeta(ctx context.Context, obj fs.Object) *EntryMeta {
+	key := strings.TrimPrefix(strings.ReplaceAll(obj.Remote(), "\\", "/"), "/")
+	mod := obj.ModTime(ctx).UTC()
+	size := obj.Size()
+
+	etag := ""
+	if h, err := obj.Hash(ctx, hash.MD5); err == nil && h != "" {
+		etag = strings.ToLower(h)
+	}
+	if etag == "" {
+		etag = fmt.Sprintf("%x-%x", mod.UnixNano(), size)
+	}
+
+	ct := fs.MimeType(ctx, obj)
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	return &EntryMeta{
+		Key:          key,
+		Name:         path.Base(key),
+		IsDir:        false,
+		Size:         size,
+		ETag:         etag,
+		ContentType:  ct,
+		LastModified: mod,
+	}
+}
+
+func dirToMeta(dir fs.Directory) *EntryMeta {
+	key := strings.TrimSuffix(strings.TrimPrefix(strings.ReplaceAll(dir.Remote(), "\\", "/"), "/"), "/")
+	return &EntryMeta{
+		Key:          key,
+		Name:         path.Base(key),
+		IsDir:        true,
+		LastModified: dir.ModTime(context.Background()).UTC(),
+	}
+}

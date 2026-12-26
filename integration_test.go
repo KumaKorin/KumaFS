@@ -1,0 +1,803 @@
+package kumafs_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/crypto/ssh"
+
+	"kumafs/internal/adminapi"
+	"kumafs/internal/backend"
+	"kumafs/internal/config"
+	"kumafs/internal/s3api"
+	"kumafs/internal/sftpapi"
+	"kumafs/internal/store"
+	"kumafs/internal/uploader"
+	"kumafs/internal/vfs"
+	"kumafs/internal/webdavapi"
+)
+
+type testEnv struct {
+	cfg      *config.Config
+	st       *store.Store
+	quota    *store.DiskQuota
+	router   *vfs.Router
+	s3Srv    *s3api.Server
+	s3HTTP   *httptest.Server
+	davHTTP  *httptest.Server
+	admHTTP  *httptest.Server
+	sftpSrv  *sftpapi.Server
+	rwAK     string
+	rwSK     string
+	roAK     string
+	roSK     string
+	pubKey   string
+	sshPriv  ssh.Signer
+	baseDir  string
+	rwBucket string
+}
+
+func setupTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cfg := config.DefaultConfig()
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.TempDir = filepath.Join(dir, "tmp")
+	cfg.S3Region = "us-east-1"
+	cfg.S3BaseDomains = []string{"s3.kumafs.test"}
+	cfg.TempSoftLimitBytes = 64 * config.MiB
+	cfg.TempHardLimitBytes = 128 * config.MiB
+	_ = cfg.Normalize()
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	hash, _ := bcrypt.GenerateFromPassword([]byte("secretpass"), bcrypt.MinCost)
+	if err := st.UpsertAdminUser(context.Background(), "admin", string(hash)); err != nil {
+		t.Fatal(err)
+	}
+
+	storageRoot := filepath.Join(dir, "storage")
+	_ = os.MkdirAll(storageRoot, 0o755)
+	ch := &store.Channel{
+		ID:       "ch-local",
+		Name:     "local-test",
+		Provider: "local",
+		RootPath: storageRoot,
+		Config:   map[string]string{},
+		Enabled:  true,
+		Status:   "healthy",
+	}
+	if err := st.CreateChannel(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &store.Mount{
+		ID:         "mnt-media",
+		Bucket:     "media",
+		ChannelID:  ch.ID,
+		SubPath:    "sub",
+		ReadOnly:   false,
+		AutoCreate: true,
+		Enabled:    true,
+	}
+	if err := st.CreateMount(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+
+	// Generate SSH keypair for SFTP public key auth test
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKeyLine := string(ssh.MarshalAuthorizedKey(sshPub))
+
+	rwCred := &store.Credential{
+		ID:            "cred-rw",
+		Name:          "rw-user",
+		AccessKey:     "KUMARWKEY1234567",
+		SecretKey:     "rw-super-secret-key-0123456789abcdef",
+		Protocols:     []string{"s3", "webdav", "sftp"},
+		Permissions:   []store.BucketRule{{Bucket: "*", Access: "readwrite"}},
+		SSHPublicKeys: pubKeyLine,
+		Enabled:       true,
+	}
+	if err := st.CreateCredential(context.Background(), rwCred); err != nil {
+		t.Fatal(err)
+	}
+
+	roCred := &store.Credential{
+		ID:          "cred-ro",
+		Name:        "ro-user",
+		AccessKey:   "KUMAROKEY1234567",
+		SecretKey:   "ro-super-secret-key-0123456789abcdef",
+		Protocols:   []string{"s3", "webdav"},
+		Permissions: []store.BucketRule{{Bucket: "media", Access: "read"}},
+		Enabled:     true,
+	}
+	if err := st.CreateCredential(context.Background(), roCred); err != nil {
+		t.Fatal(err)
+	}
+
+	quota := store.NewDiskQuota(cfg.TempSoftLimitBytes, cfg.TempHardLimitBytes)
+	bm, err := backend.NewManager(cfg.RcloneConfPath(), cfg.TempDir, st, quota, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := vfs.NewMetrics(st)
+	t.Cleanup(metrics.Close)
+
+	rbac := vfs.NewRBAC(st)
+	router := vfs.NewRouter(st, bm, rbac, metrics)
+
+	upMgr, err := uploader.NewManager(cfg, store.NewSQLMultipartStore(st), quota, router, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(upMgr.Close)
+
+	s3Srv := s3api.NewServer(cfg, st, router, upMgr, logger)
+	admSrv, err := adminapi.NewServer("test", cfg, st, router, s3Srv, quota, upMgr.StoreBackendName(), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	davSrv := webdavapi.NewServer(router, quota, cfg.TempDir, logger)
+
+	s3HTTP := httptest.NewServer(s3Srv)
+	davHTTP := httptest.NewServer(davSrv)
+	admHTTP := httptest.NewServer(admSrv)
+	t.Cleanup(func() {
+		s3HTTP.Close()
+		davHTTP.Close()
+		admHTTP.Close()
+	})
+
+	sftpSrv, err := sftpapi.NewServer("127.0.0.1:0", cfg.SSHHostKeyPath(), cfg.TempDir, router, quota, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sftpCtx, sftpCancel := context.WithCancel(context.Background())
+	go func() { _ = sftpSrv.ListenAndServe(sftpCtx) }()
+	t.Cleanup(func() {
+		sftpCancel()
+		_ = sftpSrv.Close()
+	})
+	// Wait briefly for listener to bind
+	for i := 0; i < 50 && sftpSrv.Addr() == "127.0.0.1:0"; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	return &testEnv{
+		cfg:      cfg,
+		st:       st,
+		quota:    quota,
+		router:   router,
+		s3Srv:    s3Srv,
+		s3HTTP:   s3HTTP,
+		davHTTP:  davHTTP,
+		admHTTP:  admHTTP,
+		sftpSrv:  sftpSrv,
+		rwAK:     rwCred.AccessKey,
+		rwSK:     rwCred.SecretKey,
+		roAK:     roCred.AccessKey,
+		roSK:     roCred.SecretKey,
+		pubKey:   pubKeyLine,
+		sshPriv:  sshSigner,
+		baseDir:  dir,
+		rwBucket: "media",
+	}
+}
+
+func newS3Client(endpoint, ak, sk string, usePathStyle bool, targetAddr string) *s3.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if targetAddr != "" && (strings.Contains(addr, "s3.kumafs.test") || strings.Contains(addr, "hot.kumafs.test")) {
+				return dialer.DialContext(ctx, network, targetAddr)
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	awsCfg := aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider(ak, sk, ""),
+		HTTPClient:  &http.Client{Transport: tr},
+	}
+	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = usePathStyle
+	})
+}
+
+func TestS3PathStyleAndVirtualHosted(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+	targetAddr := env.s3HTTP.Listener.Addr().String()
+
+	// 1. Path-Style client
+	psClient := newS3Client(env.s3HTTP.URL, env.rwAK, env.rwSK, true, "")
+	buckets, err := psClient.ListBuckets(ctx, &s3.ListBucketsInput{})
+	if err != nil {
+		t.Fatalf("ListBuckets failed: %v", err)
+	}
+	if len(buckets.Buckets) != 1 || aws.ToString(buckets.Buckets[0].Name) != "media" {
+		t.Fatalf("unexpected buckets: %+v", buckets.Buckets)
+	}
+
+	payload := bytes.Repeat([]byte("KumaFS-VFS-Test-"), 4096) // 64 KiB
+	if _, err := psClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("hello/path.txt"),
+		Body:   bytes.NewReader(payload),
+	}); err != nil {
+		t.Fatalf("Path-Style PutObject failed: %v", err)
+	}
+
+	// Range 206 read
+	rangeResp, err := psClient.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("hello/path.txt"),
+		Range:  aws.String("bytes=0-15"),
+	})
+	if err != nil {
+		t.Fatalf("Range GetObject failed: %v", err)
+	}
+	part, _ := io.ReadAll(rangeResp.Body)
+	_ = rangeResp.Body.Close()
+	if string(part) != "KumaFS-VFS-Test-" {
+		t.Fatalf("unexpected range content: %q", string(part))
+	}
+
+	// 2. Virtual-Hosted Style client (UsePathStyle: false -> media.s3.kumafs.test)
+	vhClient := newS3Client("http://s3.kumafs.test", env.rwAK, env.rwSK, false, targetAddr)
+	vhResp, err := vhClient.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("hello/path.txt"),
+	})
+	if err != nil {
+		t.Fatalf("Virtual-Hosted GetObject failed: %v", err)
+	}
+	got, _ := io.ReadAll(vhResp.Body)
+	_ = vhResp.Body.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("Virtual-Hosted body mismatch: got %d bytes want %d", len(got), len(payload))
+	}
+
+	// Virtual-Hosted PutObject
+	vhData := []byte("uploaded via virtual host!")
+	if _, err := vhClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("vhost/test.txt"),
+		Body:   bytes.NewReader(vhData),
+	}); err != nil {
+		t.Fatalf("Virtual-Hosted PutObject failed: %v", err)
+	}
+
+	// ListObjectsV2 with delimiter "/"
+	listResp, err := vhClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:    aws.String("media"),
+		Delimiter: aws.String("/"),
+	})
+	if err != nil {
+		t.Fatalf("ListObjectsV2 failed: %v", err)
+	}
+	if len(listResp.CommonPrefixes) < 2 {
+		t.Fatalf("expected >= 2 common prefixes, got %+v", listResp.CommonPrefixes)
+	}
+
+	// ListObjectsV2 with encoding-type=url
+	encList, err := vhClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:       aws.String("media"),
+		EncodingType: types.EncodingTypeUrl,
+	})
+	if err != nil {
+		t.Fatalf("ListObjectsV2 encoding-type=url failed: %v", err)
+	}
+	if encList.EncodingType != types.EncodingTypeUrl {
+		t.Fatalf("expected EncodingType=url, got %q", encList.EncodingType)
+	}
+
+	// Conditional GET If-None-Match -> 304 Not Modified
+	headResp, err := vhClient.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("vhost/test.txt"),
+	})
+	if err != nil || headResp.ETag == nil {
+		t.Fatalf("HeadObject failed: %v", err)
+	}
+	if _, err := vhClient.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:      aws.String("media"),
+		Key:         aws.String("vhost/test.txt"),
+		IfNoneMatch: headResp.ETag,
+	}); err == nil || !strings.Contains(err.Error(), "304") && !strings.Contains(err.Error(), "NotModified") {
+		t.Fatalf("expected 304 Not Modified for matching If-None-Match, got %v", err)
+	}
+
+	// Presigned GET via Virtual-Hosted Style
+	presigner := s3.NewPresignClient(vhClient)
+	pre, err := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("vhost/test.txt"),
+	}, s3.WithPresignExpires(5*time.Minute))
+	if err != nil {
+		t.Fatalf("PresignGetObject failed: %v", err)
+	}
+	if !strings.Contains(pre.URL, "media.s3.kumafs.test") {
+		t.Fatalf("expected virtual host in presigned URL, got %s", pre.URL)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	preClient := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, targetAddr)
+		},
+	}}
+	preResp, err := preClient.Get(pre.URL)
+	if err != nil {
+		t.Fatalf("Presigned GET failed: %v", err)
+	}
+	preBody, _ := io.ReadAll(preResp.Body)
+	_ = preResp.Body.Close()
+	if preResp.StatusCode != 200 || !bytes.Equal(preBody, vhData) {
+		t.Fatalf("Presigned GET unexpected: status=%d body=%q", preResp.StatusCode, string(preBody))
+	}
+
+	// PutBucketCors + OPTIONS preflight
+	if _, err := vhClient.PutBucketCors(ctx, &s3.PutBucketCorsInput{
+		Bucket: aws.String("media"),
+		CORSConfiguration: &types.CORSConfiguration{
+			CORSRules: []types.CORSRule{{
+				AllowedOrigins: []string{"https://cloudreve.example.com"},
+				AllowedMethods: []string{"PUT", "GET"},
+				AllowedHeaders: []string{"*"},
+				ExposeHeaders:  []string{"ETag"},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketCors failed: %v", err)
+	}
+	optReq, _ := http.NewRequest(http.MethodOptions, "http://media.s3.kumafs.test/vhost/test.txt", nil)
+	optReq.Header.Set("Origin", "https://cloudreve.example.com")
+	optReq.Header.Set("Access-Control-Request-Method", "PUT")
+	optResp, err := preClient.Do(optReq)
+	if err != nil {
+		t.Fatalf("OPTIONS preflight failed: %v", err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.Header.Get("Access-Control-Allow-Origin") != "https://cloudreve.example.com" ||
+		!strings.Contains(optResp.Header.Get("Access-Control-Expose-Headers"), "ETag") {
+		t.Fatalf("CORS headers mismatch: %+v", optResp.Header)
+	}
+
+	// Multipart Upload (out-of-order: Part 2 then Part 1)
+	createMP, err := vhClient.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("mp/big.bin"),
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload failed: %v", err)
+	}
+	part1 := bytes.Repeat([]byte("A"), 256*1024)
+	part2 := bytes.Repeat([]byte("B"), 128*1024)
+
+	up2, err := vhClient.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket:     aws.String("media"),
+		Key:        aws.String("mp/big.bin"),
+		UploadId:   createMP.UploadId,
+		PartNumber: aws.Int32(2),
+		Body:       bytes.NewReader(part2),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 2 failed: %v", err)
+	}
+	up1, err := vhClient.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket:     aws.String("media"),
+		Key:        aws.String("mp/big.bin"),
+		UploadId:   createMP.UploadId,
+		PartNumber: aws.Int32(1),
+		Body:       bytes.NewReader(part1),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 1 failed: %v", err)
+	}
+	if _, err := vhClient.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String("media"),
+		Key:      aws.String("mp/big.bin"),
+		UploadId: createMP.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{
+				{PartNumber: aws.Int32(1), ETag: up1.ETag},
+				{PartNumber: aws.Int32(2), ETag: up2.ETag},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteMultipartUpload failed: %v", err)
+	}
+	if env.quota.Used() != 0 {
+		t.Fatalf("expected temp spool quota released to 0, got %d", env.quota.Used())
+	}
+	mpGet, err := vhClient.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("mp/big.bin"),
+	})
+	if err != nil {
+		t.Fatalf("GetObject multipart failed: %v", err)
+	}
+	mpBytes, _ := io.ReadAll(mpGet.Body)
+	_ = mpGet.Body.Close()
+	if !bytes.Equal(mpBytes, append(part1, part2...)) {
+		t.Fatalf("multipart payload mismatch: got %d bytes", len(mpBytes))
+	}
+
+	// CopyObject & DeleteObjects
+	if _, err := vhClient.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:     aws.String("media"),
+		Key:        aws.String("vhost/copy.txt"),
+		CopySource: aws.String("/media/vhost/test.txt"),
+	}); err != nil {
+		t.Fatalf("CopyObject failed: %v", err)
+	}
+	if _, err := vhClient.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: aws.String("media"),
+		Delete: &types.Delete{
+			Objects: []types.ObjectIdentifier{
+				{Key: aws.String("vhost/copy.txt")},
+				{Key: aws.String("vhost/test.txt")},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("DeleteObjects failed: %v", err)
+	}
+
+	// Read-only RBAC enforcement
+	roClient := newS3Client(env.s3HTTP.URL, env.roAK, env.roSK, true, "")
+	if _, err := roClient.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("hello/path.txt"),
+	}); err != nil {
+		t.Fatalf("RO GetObject should succeed: %v", err)
+	}
+	if _, err := roClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("forbidden.txt"),
+		Body:   strings.NewReader("nope"),
+	}); err == nil {
+		t.Fatalf("RO PutObject should fail with AccessDenied")
+	}
+}
+
+func TestWebDAVGateway(t *testing.T) {
+	env := setupTestEnv(t)
+	client := &http.Client{}
+
+	do := func(method, p, body, user, pass string) *http.Response {
+		t.Helper()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, env.davHTTP.URL+p, r)
+		req.SetBasicAuth(user, pass)
+		if method == "PROPFIND" {
+			req.Header.Set("Depth", "1")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("WebDAV %s %s failed: %v", method, p, err)
+		}
+		return resp
+	}
+
+	// Root PROPFIND lists bucket "media"
+	resp := do("PROPFIND", "/", "", env.rwAK, env.rwSK)
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMultiStatus || !strings.Contains(string(b), "media") {
+		t.Fatalf("WebDAV root PROPFIND unexpected: status=%d body=%s", resp.StatusCode, string(b))
+	}
+
+	// MKCOL, PUT, GET, MOVE, DELETE
+	r1 := do("MKCOL", "/media/davdir", "", env.rwAK, env.rwSK)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("MKCOL status = %d", r1.StatusCode)
+	}
+
+	r2 := do("PUT", "/media/davdir/note.txt", "hello webdav", env.rwAK, env.rwSK)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusCreated && r2.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT status = %d", r2.StatusCode)
+	}
+
+	r3 := do("GET", "/media/davdir/note.txt", "", env.roAK, env.roSK)
+	got, _ := io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusOK || string(got) != "hello webdav" {
+		t.Fatalf("RO GET unexpected: status=%d body=%q", r3.StatusCode, string(got))
+	}
+
+	// RO PUT forbidden
+	rDeny := do("PUT", "/media/davdir/blocked.txt", "x", env.roAK, env.roSK)
+	_ = rDeny.Body.Close()
+	if rDeny.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for RO WebDAV PUT, got %d", rDeny.StatusCode)
+	}
+
+	// MOVE & DELETE
+	mvReq, _ := http.NewRequest("MOVE", env.davHTTP.URL+"/media/davdir/note.txt", nil)
+	mvReq.SetBasicAuth(env.rwAK, env.rwSK)
+	mvReq.Header.Set("Destination", env.davHTTP.URL+"/media/davdir/moved.txt")
+	mvResp, err := client.Do(mvReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mvResp.Body.Close()
+	if mvResp.StatusCode != http.StatusCreated && mvResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("MOVE status = %d", mvResp.StatusCode)
+	}
+
+	rDel := do("DELETE", "/media/davdir/moved.txt", "", env.rwAK, env.rwSK)
+	_ = rDel.Body.Close()
+	if rDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE status = %d", rDel.StatusCode)
+	}
+}
+
+func TestSFTPGatewayPasswordAndPubKey(t *testing.T) {
+	env := setupTestEnv(t)
+
+	for _, tc := range []struct {
+		name string
+		auth ssh.AuthMethod
+	}{
+		{"password", ssh.Password(env.rwSK)},
+		{"pubkey", ssh.PublicKeys(env.sshPriv)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sshCfg := &ssh.ClientConfig{
+				User:            env.rwAK,
+				Auth:            []ssh.AuthMethod{tc.auth},
+				HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+				Timeout:         5 * time.Second,
+			}
+			conn, err := ssh.Dial("tcp", env.sftpSrv.Addr(), sshCfg)
+			if err != nil {
+				t.Fatalf("ssh dial failed: %v", err)
+			}
+			defer conn.Close()
+
+			sc, err := sftp.NewClient(conn)
+			if err != nil {
+				t.Fatalf("sftp client failed: %v", err)
+			}
+			defer sc.Close()
+
+			rootEntries, err := sc.ReadDir("/")
+			if err != nil {
+				t.Fatalf("ReadDir / failed: %v", err)
+			}
+			if len(rootEntries) != 1 || rootEntries[0].Name() != "media" {
+				t.Fatalf("unexpected root entries: %+v", rootEntries)
+			}
+
+			dir := "/media/sftp-" + tc.name
+			if err := sc.Mkdir(dir); err != nil {
+				t.Fatalf("Mkdir failed: %v", err)
+			}
+			f, err := sc.Create(dir + "/hello.bin")
+			if err != nil {
+				t.Fatalf("Create failed: %v", err)
+			}
+			data := []byte("0123456789ABCDEF-SFTP")
+			if _, err := f.Write(data); err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("Close failed: %v", err)
+			}
+
+			rf, err := sc.Open(dir + "/hello.bin")
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			buf := make([]byte, 4)
+			n, err := rf.ReadAt(buf, 10)
+			_ = rf.Close()
+			if err != nil && err != io.EOF {
+				t.Fatalf("ReadAt failed: %v", err)
+			}
+			if string(buf[:n]) != "ABCD" {
+				t.Fatalf("ReadAt mismatch: got %q want ABCD", string(buf[:n]))
+			}
+
+			if err := sc.Rename(dir+"/hello.bin", dir+"/renamed.bin"); err != nil {
+				t.Fatalf("Rename failed: %v", err)
+			}
+			if err := sc.Remove(dir + "/renamed.bin"); err != nil {
+				t.Fatalf("Remove failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestAdminAPIAndDynamicVirtualHostHotReload(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	// 1. Login
+	loginBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "secretpass"})
+	resp, err := http.Post(env.admHTTP.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&loginRes)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || loginRes.Token == "" {
+		t.Fatalf("admin login failed: status=%d", resp.StatusCode)
+	}
+
+	req := func(method, p string, body any) *http.Response {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		hreq, _ := http.NewRequest(method, env.admHTTP.URL+p, r)
+		hreq.Header.Set("Authorization", "Bearer "+loginRes.Token)
+		hreq.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(hreq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// 2. Hot-reload S3 Virtual-Hosted Base Domains to include hot.kumafs.test
+	setRes := req(http.MethodPut, "/api/v1/settings", map[string]any{
+		"s3_region":            "us-east-1",
+		"s3_base_domains":      []string{"hot.kumafs.test", "s3.kumafs.test"},
+		"cors_allowed_origins": []string{"*"},
+	})
+	_ = setRes.Body.Close()
+	if setRes.StatusCode != 200 {
+		t.Fatalf("PUT settings failed: %d", setRes.StatusCode)
+	}
+
+	// 3. Verify S3 immediately accepts Virtual-Hosted requests on media.hot.kumafs.test
+	hotClient := newS3Client("http://hot.kumafs.test", env.rwAK, env.rwSK, false, env.s3HTTP.Listener.Addr().String())
+	if _, err := hotClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"),
+		Key:    aws.String("hot.txt"),
+		Body:   strings.NewReader(fmt.Sprintf("hot-reload-ok-%d", time.Now().Unix())),
+	}); err != nil {
+		t.Fatalf("Hot-reloaded Virtual-Hosted PutObject failed: %v", err)
+	}
+
+	// 4. Verify Overview & Providers respond 200
+	ovRes := req(http.MethodGet, "/api/v1/overview", nil)
+	var ovMap map[string]any
+	_ = json.NewDecoder(ovRes.Body).Decode(&ovMap)
+	_ = ovRes.Body.Close()
+	if ovRes.StatusCode != 200 || ovMap["db_driver"] != "sqlite" || ovMap["multipart_store"] != "sqlite" {
+		t.Fatalf("GET overview unexpected: status=%d body=%+v", ovRes.StatusCode, ovMap)
+	}
+	prRes := req(http.MethodGet, "/api/v1/providers", nil)
+	var provs []map[string]any
+	_ = json.NewDecoder(prRes.Body).Decode(&provs)
+	_ = prRes.Body.Close()
+	if prRes.StatusCode != 200 || len(provs) < 10 {
+		t.Fatalf("expected >= 10 providers, got status=%d count=%d", prRes.StatusCode, len(provs))
+	}
+
+	// 5. Verify creating a credential records an ADMIN audit log entry
+	credRes := req(http.MethodPost, "/api/v1/credentials", map[string]any{
+		"name":      "audit-test-key",
+		"protocols": []string{"s3"},
+	})
+	_ = credRes.Body.Close()
+	if credRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST credentials failed: %d", credRes.StatusCode)
+	}
+
+	// 6. Verify admin username rename via PUT /api/v1/auth/profile
+	profRes := req(http.MethodPut, "/api/v1/auth/profile", map[string]string{
+		"current_password": "secretpass",
+		"new_username":     "kumaadmin",
+		"new_password":     "",
+	})
+	var profData struct {
+		Username string `json:"username"`
+		Token    string `json:"token"`
+	}
+	_ = json.NewDecoder(profRes.Body).Decode(&profData)
+	_ = profRes.Body.Close()
+	if profRes.StatusCode != 200 || profData.Username != "kumaadmin" || profData.Token == "" {
+		t.Fatalf("PUT profile rename failed: status=%d data=%+v", profRes.StatusCode, profData)
+	}
+	loginRes.Token = profData.Token
+
+	// Wait briefly for async audit writer to flush
+	time.Sleep(150 * time.Millisecond)
+	auditRes := req(http.MethodGet, "/api/v1/audit?protocol=admin&page=1&page_size=50", nil)
+	var auditPage struct {
+		Items    []store.AuditLog `json:"items"`
+		Total    int64            `json:"total"`
+		Page     int              `json:"page"`
+		PageSize int              `json:"page_size"`
+	}
+	_ = json.NewDecoder(auditRes.Body).Decode(&auditPage)
+	_ = auditRes.Body.Close()
+	if auditRes.StatusCode != 200 || auditPage.Page != 1 || auditPage.PageSize != 50 || auditPage.Total < 4 {
+		t.Fatalf("GET admin audit failed: status=%d page=%d size=%d total=%d", auditRes.StatusCode, auditPage.Page, auditPage.PageSize, auditPage.Total)
+	}
+	seenActions := map[string]bool{}
+	for _, l := range auditPage.Items {
+		seenActions[l.Action] = true
+	}
+	for _, mustAction := range []string{"AdminLogin", "UpdateSettings", "CreateCredential", "AdminUpdateProfile"} {
+		if !seenActions[mustAction] {
+			t.Fatalf("expected admin audit action %q in %+v", mustAction, seenActions)
+		}
+	}
+
+	// Verify pagination returns disjoint slices with identical total
+	p1Res := req(http.MethodGet, "/api/v1/audit?protocol=admin&page=1&page_size=2", nil)
+	var p1 struct {
+		Items []store.AuditLog `json:"items"`
+		Total int64            `json:"total"`
+	}
+	_ = json.NewDecoder(p1Res.Body).Decode(&p1)
+	_ = p1Res.Body.Close()
+	p2Res := req(http.MethodGet, "/api/v1/audit?protocol=admin&page=2&page_size=2", nil)
+	var p2 struct {
+		Items []store.AuditLog `json:"items"`
+		Total int64            `json:"total"`
+	}
+	_ = json.NewDecoder(p2Res.Body).Decode(&p2)
+	_ = p2Res.Body.Close()
+	if p1Res.StatusCode != 200 || p2Res.StatusCode != 200 || len(p1.Items) != 2 || len(p2.Items) != 2 || p1.Total != p2.Total {
+		t.Fatalf("audit pagination failed: p1=%d/%d p2=%d/%d", len(p1.Items), p1.Total, len(p2.Items), p2.Total)
+	}
+	seenIDs := map[int64]bool{}
+	for _, it := range append(p1.Items, p2.Items...) {
+		if seenIDs[it.ID] {
+			t.Fatalf("duplicate audit id %d across pages", it.ID)
+		}
+		seenIDs[it.ID] = true
+	}
+}

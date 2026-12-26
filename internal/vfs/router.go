@@ -1,0 +1,213 @@
+package vfs
+
+import (
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+
+	"kumafs/internal/backend"
+	"kumafs/internal/store"
+)
+
+var (
+	ErrNoSuchBucket   = errors.New("bucket not found")
+	ErrReadOnlyMount  = errors.New("mount is read-only")
+	ErrChannelOffline = errors.New("storage channel is disabled")
+)
+
+// ResolvedMount holds the resolved mount, channel, rclone fs.Fs, and normalized key.
+type ResolvedMount struct {
+	Mount   *store.Mount
+	Channel *store.Channel
+	Fs      fs.Fs
+	Key     string
+}
+
+// Router maps virtual (bucket, key) paths to embedded rclone backend fs.Fs instances with RBAC enforcement.
+type Router struct {
+	store   *store.Store
+	backend *backend.Manager
+	rbac    *RBAC
+	metrics *Metrics
+}
+
+func NewRouter(st *store.Store, bm *backend.Manager, rbac *RBAC, metrics *Metrics) *Router {
+	return &Router{
+		store:   st,
+		backend: bm,
+		rbac:    rbac,
+		metrics: metrics,
+	}
+}
+
+func (r *Router) RBAC() *RBAC             { return r.rbac }
+func (r *Router) Backend() *backend.Manager { return r.backend }
+func (r *Router) Metrics() *Metrics       { return r.metrics }
+func (r *Router) Store() *store.Store     { return r.store }
+
+// ListBuckets returns enabled mounts visible to principal (or all enabled mounts when principal == nil for Admin Explorer).
+func (r *Router) ListBuckets(ctx context.Context, principal *Principal) ([]*store.Mount, error) {
+	mounts, err := r.store.ListMounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if principal == nil {
+		var enabled []*store.Mount
+		for _, m := range mounts {
+			if m.Enabled {
+				enabled = append(enabled, m)
+			}
+		}
+		return enabled, nil
+	}
+	return principal.FilterBuckets(mounts), nil
+}
+
+// Resolve enforces RBAC + mount read-only status and returns the live rclone fs.Fs.
+// Pass principal == nil to bypass RBAC (for trusted Admin Explorer operations).
+func (r *Router) Resolve(ctx context.Context, principal *Principal, bucket, key string, write bool) (*ResolvedMount, error) {
+	bucket = strings.ToLower(strings.TrimSpace(bucket))
+	cleanKey := backend.NormalizeRelPath(key)
+	if bucket == "" {
+		return nil, ErrNoSuchBucket
+	}
+
+	if principal != nil {
+		if !principal.CanAccess(bucket, cleanKey, write) {
+			return nil, ErrForbidden
+		}
+	}
+
+	m, err := r.store.GetMountByBucket(ctx, bucket)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrNoSuchBucket
+		}
+		return nil, err
+	}
+	if !m.Enabled {
+		return nil, ErrNoSuchBucket
+	}
+	if write && m.ReadOnly {
+		return nil, ErrReadOnlyMount
+	}
+
+	ch, err := r.store.GetChannel(ctx, m.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	if !ch.Enabled {
+		return nil, ErrChannelOffline
+	}
+
+	targetFs, err := r.backend.GetFs(ctx, ch, m.SubPath, m.AutoCreate)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ResolvedMount{
+		Mount:   m,
+		Channel: ch,
+		Fs:      targetFs,
+		Key:     cleanKey,
+	}, nil
+}
+
+func (r *Router) Stat(ctx context.Context, p *Principal, bucket, key string) (*backend.EntryMeta, error) {
+	rm, err := r.Resolve(ctx, p, bucket, key, false)
+	if err != nil {
+		return nil, err
+	}
+	return r.backend.Stat(ctx, rm.Fs, rm.Key)
+}
+
+func (r *Router) List(ctx context.Context, p *Principal, bucket, dirPath string) ([]*backend.EntryMeta, error) {
+	rm, err := r.Resolve(ctx, p, bucket, dirPath, false)
+	if err != nil {
+		return nil, err
+	}
+	return r.backend.List(ctx, rm.Fs, rm.Key)
+}
+
+func (r *Router) ListRecursive(ctx context.Context, p *Principal, bucket, prefix, delimiter string) ([]*backend.EntryMeta, []string, error) {
+	rm, err := r.Resolve(ctx, p, bucket, prefix, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r.backend.ListRecursive(ctx, rm.Fs, prefix, delimiter)
+}
+
+func (r *Router) OpenStream(ctx context.Context, p *Principal, bucket, key string, rangeStart, rangeEnd int64) (io.ReadCloser, *backend.EntryMeta, bool, string, int64, error) {
+	rm, err := r.Resolve(ctx, p, bucket, key, false)
+	if err != nil {
+		return nil, nil, false, "", 0, err
+	}
+	return r.backend.OpenStream(ctx, rm.Fs, rm.Key, rangeStart, rangeEnd)
+}
+
+func (r *Router) PutStream(ctx context.Context, p *Principal, bucket, key string, body io.Reader, size int64, contentType string, modTime time.Time) (*backend.EntryMeta, string, error) {
+	rm, err := r.Resolve(ctx, p, bucket, key, true)
+	if err != nil {
+		return nil, "", err
+	}
+	return r.backend.PutStream(ctx, rm.Fs, rm.Key, body, size, contentType, modTime)
+}
+
+func (r *Router) Mkdir(ctx context.Context, p *Principal, bucket, dirPath string) error {
+	rm, err := r.Resolve(ctx, p, bucket, dirPath, true)
+	if err != nil {
+		return err
+	}
+	return r.backend.Mkdir(ctx, rm.Fs, rm.Key)
+}
+
+func (r *Router) DeleteObject(ctx context.Context, p *Principal, bucket, key string, idempotent bool) error {
+	rm, err := r.Resolve(ctx, p, bucket, key, true)
+	if err != nil {
+		return err
+	}
+	return r.backend.DeleteObject(ctx, rm.Fs, rm.Key, idempotent)
+}
+
+func (r *Router) RemoveAll(ctx context.Context, p *Principal, bucket, key string) error {
+	rm, err := r.Resolve(ctx, p, bucket, key, true)
+	if err != nil {
+		return err
+	}
+	return r.backend.RemoveAll(ctx, rm.Fs, rm.Key)
+}
+
+func (r *Router) CopyObject(ctx context.Context, p *Principal, srcBucket, srcKey, dstBucket, dstKey string) (*backend.EntryMeta, error) {
+	srcRM, err := r.Resolve(ctx, p, srcBucket, srcKey, false)
+	if err != nil {
+		return nil, err
+	}
+	dstRM, err := r.Resolve(ctx, p, dstBucket, dstKey, true)
+	if err != nil {
+		return nil, err
+	}
+	return r.backend.CopyObject(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
+}
+
+func (r *Router) Move(ctx context.Context, p *Principal, srcBucket, srcKey, dstBucket, dstKey string) error {
+	srcRM, err := r.Resolve(ctx, p, srcBucket, srcKey, true)
+	if err != nil {
+		return err
+	}
+	dstRM, err := r.Resolve(ctx, p, dstBucket, dstKey, true)
+	if err != nil {
+		return err
+	}
+	meta, err := r.backend.Stat(ctx, srcRM.Fs, srcRM.Key)
+	if err != nil {
+		return err
+	}
+	if meta.IsDir {
+		return r.backend.MoveDir(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
+	}
+	return r.backend.Move(ctx, srcRM.Fs, srcRM.Key, dstRM.Fs, dstRM.Key)
+}

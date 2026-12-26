@@ -1,0 +1,44 @@
+# KumaFS — Universal Storage Gateway Configuration Example
+# Environment variables take precedence over this file.
+
+[server]
+admin_listen = ":9090"
+s3_listen = ":9000"
+webdav_listen = ":9001"
+sftp_listen = ":2022"
+log_level = "info"
+
+[admin]
+username = "admin"
+password = "change-me-strong-password"
+bootstrap_local = true
+
+[database]
+# "sqlite" (default, zero-dependency) or "mysql"
+driver = "sqlite"
+# Required when driver = "mysql"
+# dsn = "kumafs:secret@tcp(127.0.0.1:3306)/kumafs?parseTime=true&charset=utf8mb4"
+max_open_conns = 25
+max_idle_conns = 10
+
+[redis]
+# Optional: store S3 Multipart Upload METADATA ONLY in Redis with TTL auto-expiry.
+# File payload bytes are ALWAYS streamed or spooled to local temp disk (never Redis RAM).
+enabled = false
+addr = "127.0.0.1:6379"
+password = ""
+db = 0
+prefix = "kumafs:"
+
+[s3]
+region = "us-east-1"
+base_domains = ["s3.localhost", "s3.example.com"]
+cors_allowed_origins = ["*"]
+
+[storage]
+data_dir = "./data"
+temp_dir = ""
+temp_soft_limit = "16GiB"
+temp_hard_limit = "18GiB"
+upload_part_ttl = "24h"
+flush_concurrency = 4

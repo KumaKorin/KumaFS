@@ -1,0 +1,7 @@
+data/
+config.toml
+web/node_modules/
+.git/
+*.exe
+*.db
+*.log
