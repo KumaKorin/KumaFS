@@ -109,8 +109,10 @@ func RateLimitKey(raw string) string {
 	return masked.String() + "/64"
 }
 
-// ClientIP resolves the real client IP, honoring CF-Connecting-IP, X-Forwarded-For, and X-Real-IP
+// ClientIP resolves the real client IP, honoring X-Forwarded-For and X-Real-IP
 // only when the immediate TCP peer is within trusted.
+// CF-Connecting-IP is intentionally NOT prioritized blindly so non-Cloudflare reverse proxies
+// (Nginx/Caddy) cannot have client-spoofed CF-Connecting-IP bypass rate limiters.
 // For X-Forwarded-For, all header lines are combined and walked right-to-left to select the
 // rightmost non-trusted valid IP; if all hops are trusted, the peer IP is returned.
 func ClientIP(r *http.Request, trusted []*net.IPNet) string {
@@ -121,12 +123,6 @@ func ClientIP(r *http.Request, trusted []*net.IPNet) string {
 	peer := net.ParseIP(peerStr)
 	if peer == nil || !IsTrustedIP(peer, trusted) {
 		return peerStr
-	}
-
-	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
-		if ip := net.ParseIP(cfIP); ip != nil {
-			return canonicalIP(ip)
-		}
 	}
 
 	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {

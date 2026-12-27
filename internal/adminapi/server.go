@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -205,6 +206,29 @@ func (s *Server) applySavedSettings(ctx context.Context) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", "KumaFS")
+	if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+					u, err := url.Parse(origin)
+					if err != nil || !strings.EqualFold(u.Host, r.Host) {
+						writeErr(w, http.StatusForbidden, "跨源请求被拒绝")
+						return
+					}
+				}
+				if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" || sfs == "same-site" {
+					writeErr(w, http.StatusForbidden, "跨站请求被拒绝")
+					return
+				}
+				ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+				if strings.TrimSpace(r.Header.Get("X-Requested-With")) == "" && !strings.HasPrefix(ct, "application/json") {
+					writeErr(w, http.StatusForbidden, "缺少 CSRF 防护请求头")
+					return
+				}
+			}
+		}
+	}
 	if r.Body != nil && strings.HasPrefix(r.URL.Path, "/api/v1/") {
 		var maxBody int64 = 1 << 20 // 1 MiB default for JSON control-plane endpoints
 		switch {
@@ -564,6 +588,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 			if p.SID != "" {
 				_ = s.store.DeletePassportSession(r.Context(), p.SID)
 				s.rotateLocks.Delete(p.SID)
+			} else if p.UID != "" {
+				_ = s.store.BumpUserTokenVersion(r.Context(), p.UID)
+			} else if u, err := s.store.GetAdminUser(r.Context(), p.User); err == nil {
+				_ = s.store.BumpUserTokenVersion(r.Context(), u.ID)
 			}
 			s.recordAudit(r, p.User, "AdminLogout", "", "", http.StatusOK, 0, "")
 		}
@@ -792,6 +820,48 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request, u *s
 	writeJSON(w, http.StatusOK, list)
 }
 
+func (s *Server) validateChannelPolicy(ctx context.Context, u *store.AdminUser, provider string, cfg map[string]string) (string, int) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if u.Role != "admin" && provider == "local" {
+		return "普通账号不允许创建或导入本地磁盘通道", http.StatusForbidden
+	}
+	if provider != "alias" && provider != "crypt" && provider != "union" {
+		return "", 0
+	}
+	var specs []string
+	if provider == "union" {
+		specs = strings.Fields(cfg["upstreams"])
+	} else if rem := strings.TrimSpace(cfg["remote"]); rem != "" {
+		specs = []string{rem}
+	}
+	if len(specs) == 0 {
+		return "", 0
+	}
+	channels, err := s.store.ListChannels(ctx)
+	if err != nil {
+		return err.Error(), http.StatusInternalServerError
+	}
+	byName := make(map[string]*store.Channel, len(channels))
+	for _, c := range channels {
+		byName[c.Name] = c
+	}
+	for _, spec := range specs {
+		idx := strings.IndexByte(spec, ':')
+		if idx <= 0 || idx == 1 || strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, `\`) || strings.HasPrefix(spec, ".") {
+			if u.Role != "admin" {
+				return "普通账号不允许在组合通道中引用本地路径", http.StatusForbidden
+			}
+			continue
+		}
+		section := spec[:idx]
+		target, ok := byName[section]
+		if !ok || !canManageResource(u, target.OwnerID) {
+			return fmt.Sprintf("无权引用其他账号或不存在的存储通道: %s", section), http.StatusForbidden
+		}
+	}
+	return "", 0
+}
+
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var ch store.Channel
 	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
@@ -806,6 +876,11 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request, u *
 	}
 	if ch.Provider == "" {
 		writeErr(w, http.StatusBadRequest, "必须选择存储驱动类型")
+		return
+	}
+	if msg, code := s.validateChannelPolicy(r.Context(), u, ch.Provider, ch.Config); msg != "" {
+		s.recordAudit(r, u.Username, "CreateChannel", ch.Provider, ch.Name, code, 0, msg)
+		writeErr(w, code, msg)
 		return
 	}
 	ch.ID = uuid.NewString()
@@ -847,6 +922,11 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request, u *
 	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
 	if !channelNameRe.MatchString(req.Name) {
 		writeErr(w, http.StatusBadRequest, "通道名称格式无效")
+		return
+	}
+	if msg, code := s.validateChannelPolicy(r.Context(), u, req.Provider, req.Config); msg != "" {
+		s.recordAudit(r, u.Username, "UpdateChannel", req.Provider, req.Name, code, 0, msg)
+		writeErr(w, code, msg)
 		return
 	}
 	req.Status = existing.Status
@@ -926,7 +1006,7 @@ func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request, u *st
 	})
 }
 
-func (s *Server) handleTestDraftChannel(w http.ResponseWriter, r *http.Request, _ *store.AdminUser) {
+func (s *Server) handleTestDraftChannel(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	var ch store.Channel
 	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -936,6 +1016,10 @@ func (s *Server) handleTestDraftChannel(w http.ResponseWriter, r *http.Request, 
 		ch.Name = "draft-test"
 	}
 	ch.Provider = strings.ToLower(strings.TrimSpace(ch.Provider))
+	if msg, code := s.validateChannelPolicy(r.Context(), u, ch.Provider, ch.Config); msg != "" {
+		writeErr(w, code, msg)
+		return
+	}
 	latency, count, terr := s.router.Backend().TestChannel(r.Context(), &ch)
 	if terr != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "latency_ms": latency.Milliseconds(), "error": terr.Error()})
@@ -960,6 +1044,10 @@ func (s *Server) handleImportRclone(w http.ResponseWriter, r *http.Request, u *s
 	var created []string
 	var skipped []string
 	for _, sec := range sections {
+		if msg, _ := s.validateChannelPolicy(r.Context(), u, sec.Provider, sec.Config); msg != "" {
+			skipped = append(skipped, sec.Name+": "+msg)
+			continue
+		}
 		ch := &store.Channel{
 			ID:       uuid.NewString(),
 			OwnerID:  u.ID,
@@ -1169,7 +1257,15 @@ func (s *Server) handlePutMountCORS(w http.ResponseWriter, r *http.Request, u *s
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if err := s.store.PutBucketCORS(r.Context(), m.Bucket, strings.TrimSpace(req.CORSXML)); err != nil {
+	trimmedXML := strings.TrimSpace(req.CORSXML)
+	if trimmedXML != "" {
+		var cfg s3api.CORSConfiguration
+		if err := xml.Unmarshal([]byte(trimmedXML), &cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, "CORS XML 格式无效: "+err.Error())
+			return
+		}
+	}
+	if err := s.store.PutBucketCORS(r.Context(), m.Bucket, trimmedXML); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1449,6 +1545,19 @@ func (s *Server) handleExplorerList(w http.ResponseWriter, r *http.Request, u *s
 			"page_size":    pageSize,
 			"next_cursor":  res.NextCursor,
 			"has_more":     res.HasMore,
+			"native_paged": true,
+		})
+		return
+	} else if errors.Is(perr, backend.ErrNotFound) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"bucket":       bucket,
+			"path":         normPath,
+			"entries":      []*backend.EntryMeta{},
+			"total":        0,
+			"page":         page,
+			"page_size":    pageSize,
+			"next_cursor":  "",
+			"has_more":     false,
 			"native_paged": true,
 		})
 		return

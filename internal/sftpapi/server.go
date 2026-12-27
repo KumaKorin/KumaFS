@@ -214,6 +214,29 @@ func (s *Server) handleConn(rawConn net.Conn, cfg *ssh.ServerConfig) {
 	_ = rawConn.SetDeadline(time.Time{})
 	defer sshConn.Close()
 
+	// Periodically send OpenSSH keepalives with a write deadline so dead NAT connections do not leak forever.
+	keepaliveDone := make(chan struct{})
+	defer close(keepaliveDone)
+	go func() {
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepaliveDone:
+				return
+			case <-ticker.C:
+				_ = rawConn.SetDeadline(time.Now().Add(30 * time.Second))
+				_, _, err := sshConn.SendRequest("keepalive@openssh.com", true, nil)
+				if err != nil {
+					_ = sshConn.Close()
+					return
+				}
+				_ = rawConn.SetDeadline(time.Now().Add(15 * time.Minute))
+			}
+		}
+	}()
+	_ = rawConn.SetDeadline(time.Now().Add(15 * time.Minute))
+
 	credID := sshConn.Permissions.Extensions["credential_id"]
 	principal, err := s.router.RBAC().GetPrincipalByID(context.Background(), credID)
 	if err != nil {

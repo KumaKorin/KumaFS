@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"kumafs/internal/backend"
 	"kumafs/internal/config"
@@ -196,5 +197,58 @@ func TestCompleteValidationDoesNotWedgeAndConcurrentUploadPart(t *testing.T) {
 	}
 	if quota.Used() != 0 {
 		t.Fatalf("expected quota 0 after complete, got %d", quota.Used())
+	}
+}
+
+func TestAbortMultipartUploadWhilePipeBlocked(t *testing.T) {
+	cfg, st, quota, router, p, _ := setupUploaderEnv(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mpStore := store.NewSQLMultipartStore(st)
+
+	mgr, err := NewManager(cfg, mpStore, quota, router, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	uploadID, err := mgr.CreateMultipartUpload(ctx, p, "bkt", "blocked.bin", "application/octet-stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate flushWorker holding coord.mu while blocked writing to a pipe with no reader.
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	coord := mgr.getOrCreateCoord(uploadID, false)
+	coord.setPipeWriter(pw)
+	blockedStarted := make(chan struct{})
+	blockedDone := make(chan error, 1)
+	coord.mu.Lock()
+	go func() {
+		close(blockedStarted)
+		_, werr := pw.Write(bytes.Repeat([]byte("A"), 1024))
+		coord.mu.Unlock()
+		blockedDone <- werr
+	}()
+	<-blockedStarted
+	time.Sleep(30 * time.Millisecond)
+
+	abortDone := make(chan error, 1)
+	go func() {
+		abortDone <- mgr.AbortMultipartUpload(ctx, p, uploadID)
+	}()
+
+	select {
+	case aerr := <-abortDone:
+		if aerr != nil {
+			t.Fatalf("AbortMultipartUpload returned error: %v", aerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AbortMultipartUpload deadlocked waiting on coord.mu while pipe write was blocked")
+	}
+
+	if werr := <-blockedDone; werr == nil {
+		t.Fatal("expected blocked pipe write to fail after abort closed pipe")
 	}
 }

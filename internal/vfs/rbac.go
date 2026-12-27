@@ -102,6 +102,31 @@ func (p *Principal) CanAccess(bucket, key string, write bool) bool {
 	return false
 }
 
+// HasPrefixRestriction reports whether read access to bucket is restricted to specific non-empty prefixes.
+// Returns false if any read/readwrite rule grants whole-bucket access (Prefix == "").
+func (p *Principal) HasPrefixRestriction(bucket string) bool {
+	if p == nil {
+		return true
+	}
+	bucket = strings.ToLower(strings.TrimSpace(bucket))
+	matchedAny := false
+	for _, rule := range p.Permissions {
+		rb := strings.ToLower(strings.TrimSpace(rule.Bucket))
+		if rb != "*" && rb != bucket {
+			continue
+		}
+		acc := strings.ToLower(strings.TrimSpace(rule.Access))
+		if acc != "readwrite" && acc != "rw" && acc != "*" && acc != "read" && acc != "r" {
+			continue
+		}
+		matchedAny = true
+		if normalizeRBACPath(rule.Prefix) == "" {
+			return false
+		}
+	}
+	return matchedAny
+}
+
 // CanListBucket reports whether the principal has any read access inside the bucket.
 func (p *Principal) CanListBucket(bucket string) bool {
 	if p == nil {

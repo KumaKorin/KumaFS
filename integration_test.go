@@ -909,7 +909,7 @@ func TestMultiAccountIsolationAndAdminPanel(t *testing.T) {
 		t.Fatalf("alice should get 403 on admin bucket explorer, got %d", r.StatusCode)
 	}
 
-	// Alice creates her own channel, mount (alice-bkt), and wildcard credential (bucket: "*")
+	// Alice (non-admin) is blocked from creating a host local disk channel via API
 	aliceDir := filepath.Join(env.baseDir, "alice-storage")
 	_ = os.MkdirAll(aliceDir, 0o755)
 	r, raw = doJSON(http.MethodPost, "/api/v1/channels", aliceTok, map[string]any{
@@ -918,11 +918,24 @@ func TestMultiAccountIsolationAndAdminPanel(t *testing.T) {
 		"root_path": aliceDir,
 		"enabled":   true,
 	})
-	if r.StatusCode != http.StatusCreated {
-		t.Fatalf("alice create channel failed: %d %s", r.StatusCode, string(raw))
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin creating local channel, got %d %s", r.StatusCode, string(raw))
 	}
-	var aliceCh store.Channel
-	_ = json.Unmarshal(raw, &aliceCh)
+	// Seed Alice's isolated local channel directly in store to continue testing tenant mount/S3 isolation
+	aliceCh := store.Channel{
+		ID:       "ch-alice-local",
+		OwnerID:  aliceUser.ID,
+		Name:     "alice-local",
+		Provider: "local",
+		RootPath: aliceDir,
+		Config:   map[string]string{},
+		Enabled:  true,
+		Status:   "healthy",
+	}
+	if err := env.st.CreateChannel(ctx, &aliceCh); err != nil {
+		t.Fatalf("seed alice channel failed: %v", err)
+	}
+	env.router.Backend().InvalidateChannel(aliceCh.ID)
 
 	r, raw = doJSON(http.MethodPost, "/api/v1/mounts", aliceTok, map[string]any{
 		"bucket":     "alice-bkt",

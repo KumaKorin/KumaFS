@@ -149,6 +149,9 @@ func (r *Router) List(ctx context.Context, p *Principal, bucket, dirPath string)
 // ListPage uses native backend single-page cursor pagination when supported (e.g. Google Drive OAuth2).
 // Returns backend.ErrNativePaginationUnsupported when callers should fall back to List.
 func (r *Router) ListPage(ctx context.Context, p *Principal, bucket, dirPath string, page, pageSize int, cursor, search string) (*backend.PageResult, error) {
+	if p != nil && p.HasPrefixRestriction(bucket) {
+		return nil, backend.ErrNativePaginationUnsupported
+	}
 	rm, err := r.Resolve(ctx, p, bucket, dirPath, false)
 	if err != nil {
 		return nil, err

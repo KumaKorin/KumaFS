@@ -366,6 +366,7 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, a
 	}
 
 	if cascade {
+		ownedMounts, _ := s.store.ListMountsByOwner(r.Context(), target.ID)
 		chIDs, err := s.store.DeleteUserCascade(r.Context(), target.ID)
 		if err != nil {
 			if errors.Is(err, store.ErrLastAdmin) {
@@ -377,6 +378,9 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, a
 		}
 		for _, cid := range chIDs {
 			s.router.Backend().InvalidateChannel(cid)
+		}
+		for _, m := range ownedMounts {
+			s.invalidateExplorerCache(m.Bucket)
 		}
 	} else {
 		if err := s.store.DeleteUser(r.Context(), target.ID); err != nil {
@@ -521,6 +525,7 @@ func (s *Server) handleAdminDeleteMount(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateExplorerCache(bucket)
 	s.recordAudit(r, actor.Username, "AdminDeleteMount", bucket, "", http.StatusOK, 0, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

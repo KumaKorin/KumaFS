@@ -179,8 +179,14 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 		useNative := contTok == ""
 		driveCursor := ""
 		if contTok != "" {
-			if decoded, derr := base64.StdEncoding.DecodeString(contTok); derr == nil && strings.HasPrefix(string(decoded), "gd:") {
-				driveCursor = strings.TrimPrefix(string(decoded), "gd:")
+			var derr error
+			var isDrive bool
+			driveCursor, isDrive, derr = s.decodeDriveContinuationToken(contTok, p.AccessKey, bucket, prefix)
+			if derr != nil {
+				s.writeError(w, http.StatusBadRequest, "InvalidArgument", derr.Error(), r.URL.Path, reqID)
+				return http.StatusBadRequest, "InvalidArgument"
+			}
+			if isDrive {
 				useNative = true
 			}
 		}
@@ -202,6 +208,20 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 				return http.StatusOK, ""
 			}
 			resPage, perr := s.router.ListPage(r.Context(), p, bucket, strings.TrimSuffix(prefix, "/"), 1, maxKeys, driveCursor, "")
+			if errors.Is(perr, backend.ErrNotFound) {
+				s.writeXML(w, http.StatusOK, ListBucketResultV2{
+					Xmlns:             s3XMLNS,
+					Name:              bucket,
+					Prefix:            encodeKey(prefix),
+					Delimiter:         delimiter,
+					EncodingType:      encodingType,
+					KeyCount:          0,
+					MaxKeys:           maxKeys,
+					IsTruncated:       false,
+					ContinuationToken: contTok,
+				})
+				return http.StatusOK, ""
+			}
 			if perr == nil {
 				var objs []ObjectXML
 				var cps []CommonPrefix
@@ -232,7 +252,7 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, p *vf
 					CommonPrefixes:    cps,
 				}
 				if resPage.HasMore && resPage.NextCursor != "" {
-					out.NextContinuationToken = base64.StdEncoding.EncodeToString([]byte("gd:" + resPage.NextCursor))
+					out.NextContinuationToken = s.encodeDriveContinuationToken(p.AccessKey, bucket, prefix, resPage.NextCursor)
 				}
 				s.writeXML(w, http.StatusOK, out)
 				return http.StatusOK, ""

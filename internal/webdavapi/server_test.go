@@ -83,7 +83,7 @@ func TestWebDAVRateLimitAndRealIP(t *testing.T) {
 	for i := 0; i < 35; i++ {
 		req := httptest.NewRequest(http.MethodOptions, "/", nil)
 		req.RemoteAddr = "127.0.0.1:9999"
-		req.Header.Set("CF-Connecting-IP", "203.0.113.10")
+		req.Header.Set("X-Forwarded-For", "203.0.113.10")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
@@ -95,7 +95,7 @@ func TestWebDAVRateLimitAndRealIP(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		req := httptest.NewRequest("PROPFIND", "/", nil)
 		req.RemoteAddr = "127.0.0.1:9999"
-		req.Header.Set("CF-Connecting-IP", "203.0.113.10")
+		req.Header.Set("X-Forwarded-For", "203.0.113.10")
 		req.SetBasicAuth("DAVUSER", "wrongpass")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -105,7 +105,8 @@ func TestWebDAVRateLimitAndRealIP(t *testing.T) {
 	}
 	blockedReq := httptest.NewRequest("PROPFIND", "/", nil)
 	blockedReq.RemoteAddr = "127.0.0.1:9999"
-	blockedReq.Header.Set("CF-Connecting-IP", "203.0.113.10")
+	blockedReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	blockedReq.Header.Set("CF-Connecting-IP", "8.8.8.8")
 	blockedReq.SetBasicAuth("DAVUSER", "DAVSECRET")
 	blockedRec := httptest.NewRecorder()
 	srv.ServeHTTP(blockedRec, blockedReq)
@@ -116,7 +117,8 @@ func TestWebDAVRateLimitAndRealIP(t *testing.T) {
 	// Another client IP behind the same trusted proxy still succeeds and logs real IP
 	okReq := httptest.NewRequest("PROPFIND", "/docs", nil)
 	okReq.RemoteAddr = "127.0.0.1:9999"
-	okReq.Header.Set("CF-Connecting-IP", "203.0.113.99")
+	okReq.Header.Set("X-Forwarded-For", "203.0.113.99")
+	okReq.Header.Set("CF-Connecting-IP", "8.8.8.8")
 	okReq.Header.Set("Depth", "1")
 	okReq.SetBasicAuth("DAVUSER", "DAVSECRET")
 	okRec := httptest.NewRecorder()

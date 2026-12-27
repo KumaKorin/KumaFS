@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -35,6 +36,7 @@ type OAuthExchangeRequest struct {
 	RedirectURI  string `json:"redirect_uri"`
 	CodeOrURL    string `json:"code_or_url"`
 	Scope        string `json:"scope"`
+	State        string `json:"state"`
 }
 
 type OAuthExchangeResponse struct {
@@ -116,6 +118,12 @@ func exchangeOAuth(ctx context.Context, req OAuthExchangeRequest) (*OAuthExchang
 	if err != nil {
 		return nil, err
 	}
+	if expectedState := strings.TrimSpace(req.State); expectedState != "" {
+		if gotState := extractOAuthState(req.CodeOrURL); gotState != "" &&
+			subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+			return nil, fmt.Errorf("oauth state mismatch: please restart authorization")
+		}
+	}
 	code := extractOAuthCode(req.CodeOrURL)
 	if code == "" {
 		return nil, fmt.Errorf("no authorization code found in input")
@@ -129,6 +137,21 @@ func exchangeOAuth(ctx context.Context, req OAuthExchangeRequest) (*OAuthExchang
 		return nil, err
 	}
 	return &OAuthExchangeResponse{TokenJSON: string(data)}, nil
+}
+
+func extractOAuthState(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || (!strings.Contains(raw, "://") && !strings.Contains(raw, "state=")) {
+		return ""
+	}
+	parseTarget := raw
+	if !strings.Contains(parseTarget, "://") {
+		parseTarget = "http://localhost/?" + strings.TrimLeft(parseTarget, "?")
+	}
+	if u, err := url.Parse(parseTarget); err == nil {
+		return u.Query().Get("state")
+	}
+	return ""
 }
 
 func extractOAuthCode(raw string) string {

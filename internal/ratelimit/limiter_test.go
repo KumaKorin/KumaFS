@@ -100,14 +100,14 @@ func TestClientIPAndIsHTTPS(t *testing.T) {
 		t.Fatal("untrusted peer must not spoof HTTPS")
 	}
 
-	// Trusted peer uses CF-Connecting-IP
+	// Trusted peer ignores spoofed CF-Connecting-IP and honors X-Forwarded-For instead
 	cfReq := httptest.NewRequest("GET", "/", nil)
 	cfReq.RemoteAddr = "127.0.0.1:5000"
-	cfReq.Header.Set("CF-Connecting-IP", "203.0.113.42")
+	cfReq.Header.Set("CF-Connecting-IP", "8.8.8.8")
 	cfReq.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.42")
 	cfReq.Header.Set("X-Forwarded-Proto", "http, https")
 	if got := ClientIP(cfReq, trusted); got != "203.0.113.42" {
-		t.Fatalf("expected CF-Connecting-IP 203.0.113.42, got %q", got)
+		t.Fatalf("expected X-Forwarded-For 203.0.113.42 (ignoring spoofed CF-Connecting-IP), got %q", got)
 	}
 	if !IsHTTPS(cfReq, trusted) {
 		t.Fatal("expected trusted rightmost X-Forwarded-Proto=https to be true")

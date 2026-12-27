@@ -20,7 +20,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
-	"github.com/rclone/rclone/fs/config/configfile"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
@@ -69,17 +68,11 @@ type Manager struct {
 }
 
 func NewManager(rcloneConfPath, tempDir string, st *store.Store, quota *store.DiskQuota, logger *slog.Logger) (*Manager, error) {
-	if err := os.MkdirAll(filepath.Dir(rcloneConfPath), 0o755); err != nil {
-		return nil, err
-	}
+	_ = rcloneConfPath
 	if err := os.MkdirAll(tempDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := config.SetConfigPath(rcloneConfPath); err != nil {
-		return nil, fmt.Errorf("set rclone config path: %w", err)
-	}
-	configfile.Install()
-	_ = config.Data().Load()
+	config.SetData(newMemConfigStorage())
 
 	// Silence noisy internal defaults; our gateway owns structured logging.
 	ci := fs.GetConfig(context.Background())
@@ -183,9 +176,6 @@ func (m *Manager) SyncRcloneConfig(ctx context.Context) error {
 	if err := data.Save(); err != nil {
 		return err
 	}
-	if cfgPath := config.GetConfigPath(); cfgPath != "" {
-		_ = os.Chmod(cfgPath, 0o600)
-	}
 	return nil
 }
 
@@ -252,11 +242,7 @@ func (m *Manager) getOrCreateMapper(ch *store.Channel) *sqlMapper {
 		}
 		data := config.Data()
 		data.SetValue(chName, key, confVal)
-		if err := data.Save(); err == nil {
-			if cfgPath := config.GetConfigPath(); cfgPath != "" {
-				_ = os.Chmod(cfgPath, 0o600)
-			}
-		}
+		_ = data.Save()
 	})
 	m.mappers[ch.ID] = mapper
 	return mapper

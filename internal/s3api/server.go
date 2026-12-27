@@ -2,6 +2,11 @@ package s3api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -39,6 +44,7 @@ type Server struct {
 	logger          *slog.Logger
 	trustedProxies  []*net.IPNet
 	authFailLimiter *ratelimit.FailureLimiter
+	cursorHMACKey   []byte
 
 	mu          sync.RWMutex
 	region      string
@@ -47,6 +53,8 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Config, st *store.Store, router *vfs.Router, up *uploader.Manager, logger *slog.Logger) *Server {
+	cursorKey := make([]byte, 32)
+	_, _ = rand.Read(cursorKey)
 	s := &Server{
 		cfg:             cfg,
 		store:           st,
@@ -55,6 +63,7 @@ func NewServer(cfg *config.Config, st *store.Store, router *vfs.Router, up *uplo
 		logger:          logger,
 		trustedProxies:  ratelimit.MustParseTrustedProxies(cfg.TrustedProxies),
 		authFailLimiter: ratelimit.NewFailureLimiter(30, time.Minute),
+		cursorHMACKey:   cursorKey,
 		region:          cfg.S3Region,
 		baseDomains:     sortDomainsLongestFirst(cfg.S3BaseDomains),
 		corsOrigins:     append([]string{}, cfg.CORSOrigins...),
@@ -184,7 +193,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Authenticate using untouched r.Host and r.URL so both Virtual-Hosted & Path-Style signatures match natively!
-	principal, err := s.verifier.Verify(r)
+	var principal *vfs.Principal
+	var err error
+	principal, r, err = s.verifier.VerifyRequest(r)
 	if err != nil {
 		s.authFailLimiter.RecordFailure(clientIP)
 		s.logger.Debug("s3 sigv4 auth failed", "host", r.Host, "path", r.URL.Path, "vhost", virtualHosted, "ip", clientIP, "err", err)
@@ -484,10 +495,52 @@ func (s *Server) writeRouterErr(w http.ResponseWriter, r *http.Request, err erro
 	case errors.Is(err, vfs.ErrChannelOffline):
 		s.writeError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "storage channel is disabled", r.URL.Path, reqID)
 		return http.StatusServiceUnavailable, "ChannelOffline"
+	case errors.Is(err, sigv4.ErrSignatureMismatch):
+		s.writeError(w, http.StatusForbidden, "SignatureDoesNotMatch", err.Error(), r.URL.Path, reqID)
+		return http.StatusForbidden, "SignatureDoesNotMatch"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		s.writeError(w, http.StatusBadRequest, "IncompleteBody", "request body ended unexpectedly", r.URL.Path, reqID)
+		return http.StatusBadRequest, "IncompleteBody"
 	default:
 		s.writeError(w, http.StatusInternalServerError, "InternalError", err.Error(), r.URL.Path, reqID)
 		return http.StatusInternalServerError, "InternalError"
 	}
+}
+
+func (s *Server) signDriveCursor(accessKey, bucket, prefix, cursor string) string {
+	mac := hmac.New(sha256.New, s.cursorHMACKey)
+	mac.Write([]byte(accessKey + "\x00" + bucket + "\x00" + prefix + "\x00" + cursor))
+	return hex.EncodeToString(mac.Sum(nil)[:8])
+}
+
+func (s *Server) encodeDriveContinuationToken(accessKey, bucket, prefix, cursor string) string {
+	sig := s.signDriveCursor(accessKey, bucket, prefix, cursor)
+	return base64.StdEncoding.EncodeToString([]byte("gd1:" + sig + ":" + cursor))
+}
+
+func (s *Server) decodeDriveContinuationToken(token, accessKey, bucket, prefix string) (cursor string, isDrive bool, err error) {
+	decoded, derr := base64.StdEncoding.DecodeString(token)
+	if derr != nil {
+		return "", false, nil
+	}
+	raw := string(decoded)
+	if strings.HasPrefix(raw, "gd:") {
+		return "", true, errors.New("unsigned drive continuation token is not allowed")
+	}
+	if !strings.HasPrefix(raw, "gd1:") {
+		return "", false, nil
+	}
+	rest := strings.TrimPrefix(raw, "gd1:")
+	idx := strings.IndexByte(rest, ':')
+	if idx != 16 {
+		return "", true, errors.New("malformed drive continuation token")
+	}
+	gotSig, c := rest[:idx], rest[idx+1:]
+	wantSig := s.signDriveCursor(accessKey, bucket, prefix, c)
+	if !hmac.Equal([]byte(gotSig), []byte(wantSig)) || c == "" {
+		return "", true, errors.New("continuation token does not match request scope")
+	}
+	return c, true, nil
 }
 
 func quoteETag(etag string) string {

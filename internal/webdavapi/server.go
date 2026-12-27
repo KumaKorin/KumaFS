@@ -159,6 +159,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var reqCounter *countingReadCloser
+	var transfer *vfs.ActiveTransfer
+	if bucket != "" && key != "" {
+		switch r.Method {
+		case http.MethodPut:
+			transfer = s.router.Metrics().BeginTransfer("webdav", "upload", bucket, key, principal.AccessKey)
+			defer s.router.Metrics().EndTransfer(transfer)
+			if r.Body != nil {
+				reqCounter = &countingReadCloser{ReadCloser: r.Body, transfer: transfer}
+				r.Body = reqCounter
+			}
+		case http.MethodGet:
+			transfer = s.router.Metrics().BeginTransfer("webdav", "download", bucket, key, principal.AccessKey)
+			defer s.router.Metrics().EndTransfer(transfer)
+			sw.transfer = transfer
+		}
+	}
+
 	h := &webdav.Handler{
 		FileSystem: &vfsFS{
 			router:    s.router,
@@ -170,23 +188,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.ServeHTTP(sw, r)
 
+	auditBytes := sw.bytes
+	if r.Method == http.MethodPut && reqCounter != nil {
+		auditBytes = reqCounter.bytes
+	}
 	s.router.Metrics().Record(&store.AuditLog{
 		Protocol:   "webdav",
 		Action:     r.Method,
 		Principal:  principal.AccessKey,
 		Bucket:     bucket,
 		ObjectKey:  key,
-		Bytes:      sw.bytes,
+		Bytes:      auditBytes,
 		StatusCode: sw.status,
 		DurationMs: time.Since(start).Milliseconds(),
 		RemoteAddr: clientIP,
 	})
 }
 
+type countingReadCloser struct {
+	io.ReadCloser
+	bytes    int64
+	transfer *vfs.ActiveTransfer
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if n > 0 {
+		c.bytes += int64(n)
+		c.transfer.AddBytes(int64(n))
+	}
+	return n, err
+}
+
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status   int
+	bytes    int64
+	transfer *vfs.ActiveTransfer
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -197,6 +235,9 @@ func (s *statusRecorder) WriteHeader(code int) {
 func (s *statusRecorder) Write(p []byte) (int, error) {
 	n, err := s.ResponseWriter.Write(p)
 	s.bytes += int64(n)
+	if n > 0 {
+		s.transfer.AddBytes(int64(n))
+	}
 	return n, err
 }
 

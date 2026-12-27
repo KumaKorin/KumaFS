@@ -122,6 +122,7 @@ export default function Channels({ notify }: Props) {
   const [oauthOpen, setOauthOpen] = useState(false);
   const [oauthAuthURL, setOauthAuthURL] = useState('');
   const [oauthHint, setOauthHint] = useState('');
+  const [oauthState, setOauthState] = useState('');
   const [oauthCodeOrURL, setOauthCodeOrURL] = useState('');
   const [oauthBusy, setOauthBusy] = useState(false);
 
@@ -268,6 +269,7 @@ export default function Channels({ notify }: Props) {
       });
       setOauthAuthURL(res.auth_url);
       setOauthHint(res.hint);
+      setOauthState(res.state || '');
       setOauthCodeOrURL('');
       setOauthOpen(true);
     } catch (e: any) {
@@ -286,6 +288,7 @@ export default function Channels({ notify }: Props) {
         client_secret: cfgValues.client_secret || '',
         code_or_url: oauthCodeOrURL,
         scope: cfgValues.scope || '',
+        state: oauthState,
       });
       setCfgValues((prev) => ({ ...prev, token: res.token_json }));
       setOauthOpen(false);

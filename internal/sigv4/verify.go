@@ -38,20 +38,55 @@ type Verifier struct {
 	LookupKey func(ctx context.Context, accessKey string) (*vfs.Principal, error)
 }
 
-func (v *Verifier) Verify(r *http.Request) (*vfs.Principal, error) {
-	q := r.URL.Query()
-	if q.Get("X-Amz-Algorithm") != "" || q.Get("X-Amz-Signature") != "" {
-		return v.verifyPresigned(r, q)
-	}
-	if auth := r.Header.Get("Authorization"); auth != "" {
-		return v.verifyHeader(r, auth)
-	}
-	return nil, ErrMissingAuth
+// StreamSignContext carries the verified seed state needed to validate
+// AWS SigV4 STREAMING-AWS4-HMAC-SHA256-PAYLOAD chunks.
+type StreamSignContext struct {
+	SigningKey []byte
+	AmzDate    string
+	Scope      string
+	PrevSig    string
 }
 
-func (v *Verifier) verifyHeader(r *http.Request, authHeader string) (*vfs.Principal, error) {
+type streamSignCtxKey struct{}
+
+// StreamSignContextFromRequest retrieves the verified streaming signature seed from r, if present.
+func StreamSignContextFromRequest(r *http.Request) *StreamSignContext {
+	if r == nil {
+		return nil
+	}
+	sc, _ := r.Context().Value(streamSignCtxKey{}).(*StreamSignContext)
+	return sc
+}
+
+// VerifyRequest authenticates r and returns an updated request whose context carries
+// streaming chunk signature state when X-Amz-Content-Sha256 is STREAMING-AWS4-HMAC-SHA256-PAYLOAD.
+func (v *Verifier) VerifyRequest(r *http.Request) (*vfs.Principal, *http.Request, error) {
+	q := r.URL.Query()
+	if q.Get("X-Amz-Algorithm") != "" || q.Get("X-Amz-Signature") != "" {
+		p, err := v.verifyPresigned(r, q)
+		return p, r, err
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		p, sc, err := v.verifyHeaderWithStream(r, auth)
+		if err != nil {
+			return nil, r, err
+		}
+		if sc != nil {
+			r = r.WithContext(context.WithValue(r.Context(), streamSignCtxKey{}, sc))
+		}
+		return p, r, nil
+	}
+	return nil, r, ErrMissingAuth
+}
+
+func (v *Verifier) Verify(r *http.Request) (*vfs.Principal, error) {
+	p, _, err := v.VerifyRequest(r)
+	return p, err
+}
+
+func (v *Verifier) verifyHeaderWithStream(r *http.Request, authHeader string) (*vfs.Principal, *StreamSignContext, error) {
 	if !strings.HasPrefix(authHeader, Algorithm+" ") {
-		return nil, ErrMalformedAuth
+		return nil, nil, ErrMalformedAuth
 	}
 	rest := strings.TrimSpace(strings.TrimPrefix(authHeader, Algorithm))
 	parts := strings.Split(rest, ",")
@@ -72,18 +107,18 @@ func (v *Verifier) verifyHeader(r *http.Request, authHeader string) (*vfs.Princi
 		}
 	}
 	if credential == "" || signedHeadersRaw == "" || signature == "" {
-		return nil, ErrMalformedAuth
+		return nil, nil, ErrMalformedAuth
 	}
 
 	credParts := strings.Split(credential, "/")
 	if len(credParts) != 5 || credParts[3] != "s3" || credParts[4] != "aws4_request" {
-		return nil, ErrMalformedAuth
+		return nil, nil, ErrMalformedAuth
 	}
 	accessKey, dateStamp, region := credParts[0], credParts[1], credParts[2]
 
 	principal, err := v.LookupKey(r.Context(), accessKey)
 	if err != nil || principal == nil {
-		return nil, ErrInvalidAccessKey
+		return nil, nil, ErrInvalidAccessKey
 	}
 
 	amzDate := r.Header.Get("X-Amz-Date")
@@ -95,14 +130,14 @@ func (v *Verifier) verifyHeader(r *http.Request, authHeader string) (*vfs.Princi
 		}
 	}
 	if amzDate == "" {
-		return nil, ErrMalformedAuth
+		return nil, nil, ErrMalformedAuth
 	}
 	reqTime, err := time.Parse(TimeFormatISO8601, amzDate)
 	if err != nil {
-		return nil, ErrMalformedAuth
+		return nil, nil, ErrMalformedAuth
 	}
 	if diff := time.Since(reqTime); diff > MaxClockSkew || diff < -MaxClockSkew {
-		return nil, ErrRequestExpired
+		return nil, nil, ErrRequestExpired
 	}
 
 	payloadHash := r.Header.Get("X-Amz-Content-Sha256")
@@ -112,12 +147,23 @@ func (v *Verifier) verifyHeader(r *http.Request, authHeader string) (*vfs.Princi
 
 	signedHeaders := strings.Split(strings.ToLower(signedHeadersRaw), ";")
 	canonicalReq := buildCanonicalRequest(r, r.URL.Query(), signedHeaders, payloadHash)
-	expected := computeSignature(principal.SecretKey, dateStamp, region, "s3", amzDate, canonicalReq)
+	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, "s3")
+	signingKey := deriveSigningKey(principal.SecretKey, dateStamp, region, "s3")
+	expected := computeSignatureWithKey(signingKey, scope, amzDate, canonicalReq)
 
 	if !hmac.Equal([]byte(strings.ToLower(signature)), []byte(expected)) {
-		return nil, ErrSignatureMismatch
+		return nil, nil, ErrSignatureMismatch
 	}
-	return principal, nil
+	var sc *StreamSignContext
+	if payloadHash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
+		sc = &StreamSignContext{
+			SigningKey: signingKey,
+			AmzDate:    amzDate,
+			Scope:      scope,
+			PrevSig:    expected,
+		}
+	}
+	return principal, sc, nil
 }
 
 func (v *Verifier) verifyPresigned(r *http.Request, q url.Values) (*vfs.Principal, error) {
@@ -276,21 +322,28 @@ func buildCanonicalQuery(q url.Values) string {
 	return b.String()
 }
 
-func computeSignature(secretKey, dateStamp, region, service, amzDate, canonicalReq string) string {
+func deriveSigningKey(secretKey, dateStamp, region, service string) []byte {
+	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, service)
+	return hmacSHA256(kService, "aws4_request")
+}
+
+func computeSignatureWithKey(kSigning []byte, scope, amzDate, canonicalReq string) string {
 	hash := sha256.Sum256([]byte(canonicalReq))
-	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
 	stringToSign := strings.Join([]string{
 		Algorithm,
 		amzDate,
 		scope,
 		hex.EncodeToString(hash[:]),
 	}, "\n")
-
-	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
-	kRegion := hmacSHA256(kDate, region)
-	kService := hmacSHA256(kRegion, service)
-	kSigning := hmacSHA256(kService, "aws4_request")
 	return hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+}
+
+func computeSignature(secretKey, dateStamp, region, service, amzDate, canonicalReq string) string {
+	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
+	kSigning := deriveSigningKey(secretKey, dateStamp, region, service)
+	return computeSignatureWithKey(kSigning, scope, amzDate, canonicalReq)
 }
 
 func hmacSHA256(key []byte, data string) []byte {

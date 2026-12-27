@@ -47,14 +47,28 @@ type drivePagedClient struct {
 }
 
 type persistingTokenSource struct {
-	mu     sync.Mutex
-	src    oauth2.TokenSource
-	mapper *sqlMapper
-	last   string
+	mu       sync.Mutex
+	oauthCfg *oauth2.Config
+	src      oauth2.TokenSource
+	mapper   *sqlMapper
+	last     string
 }
 
 func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
-	tok, err := p.src.Token()
+	p.mu.Lock()
+	if p.mapper != nil && p.oauthCfg != nil {
+		if raw, ok := p.mapper.GetPlain("token"); ok && strings.TrimSpace(raw) != "" && raw != p.last {
+			var fresh oauth2.Token
+			if json.Unmarshal([]byte(raw), &fresh) == nil {
+				p.src = oauth2.ReuseTokenSource(&fresh, p.oauthCfg.TokenSource(context.Background(), &fresh))
+				p.last = raw
+			}
+		}
+	}
+	src := p.src
+	p.mu.Unlock()
+
+	tok, err := src.Token()
 	if err != nil {
 		return nil, err
 	}
@@ -85,11 +99,14 @@ func supportsNativeDrivePaged(ch *store.Channel) bool {
 		return false
 	}
 	if strings.TrimSpace(ch.Config["service_account_file"]) != "" ||
-		strings.TrimSpace(ch.Config["service_account_credentials"]) != "" {
+		strings.TrimSpace(ch.Config["service_account_credentials"]) != "" ||
+		strings.TrimSpace(ch.Config["impersonate"]) != "" {
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(ch.Config["shared_with_me"]), "true") {
-		return false
+	for _, flag := range []string{"shared_with_me", "trashed_only", "starred_only", "skip_gdocs", "skip_shortcuts"} {
+		if strings.EqualFold(strings.TrimSpace(ch.Config[flag]), "true") {
+			return false
+		}
 	}
 	return true
 }
@@ -149,9 +166,10 @@ func (m *Manager) getDrivePagedClient(ch *store.Channel) (*drivePagedClient, err
 	// Use context.Background() so refreshed tokens never inherit a canceled HTTP request context.
 	baseTS := oauth2.ReuseTokenSource(&tok, oauthCfg.TokenSource(context.Background(), &tok))
 	pts := &persistingTokenSource{
-		src:    baseTS,
-		mapper: mapper,
-		last:   rawTok,
+		oauthCfg: oauthCfg,
+		src:      baseTS,
+		mapper:   mapper,
+		last:     rawTok,
 	}
 
 	opts := []option.ClientOption{option.WithTokenSource(pts)}
@@ -242,12 +260,12 @@ func (m *Manager) resolveDriveFolderID(ctx context.Context, svc *drive.Service, 
 			continue
 		}
 
-		q := fmt.Sprintf("'%s' in parents and name = '%s' and mimeType = '%s' and trashed = false",
-			escapeDriveQuery(curID), escapeDriveQuery(seg), driveFolderMimeType)
+		q := fmt.Sprintf("'%s' in parents and name = '%s' and (mimeType = '%s' or mimeType = '%s') and trashed = false",
+			escapeDriveQuery(curID), escapeDriveQuery(seg), driveFolderMimeType, driveShortcutMimeType)
 		call := svc.Files.List().
 			Q(q).
-			PageSize(1).
-			Fields("files(id,name)").
+			PageSize(50).
+			Fields("files(id,name,mimeType,shortcutDetails)").
 			SupportsAllDrives(true).
 			IncludeItemsFromAllDrives(true)
 		if teamDrive != "" {
@@ -261,10 +279,25 @@ func (m *Manager) resolveDriveFolderID(ctx context.Context, svc *drive.Service, 
 		if err != nil {
 			return "", fmt.Errorf("resolve drive folder %q: %w", walked, err)
 		}
-		if len(res.Files) == 0 || res.Files[0].Id == "" {
+		nextID := ""
+		for _, f := range res.Files {
+			if f == nil {
+				continue
+			}
+			if f.MimeType == driveFolderMimeType && f.Id != "" {
+				nextID = f.Id
+				break
+			}
+			if f.MimeType == driveShortcutMimeType && f.ShortcutDetails != nil &&
+				f.ShortcutDetails.TargetMimeType == driveFolderMimeType && f.ShortcutDetails.TargetId != "" {
+				nextID = f.ShortcutDetails.TargetId
+				break
+			}
+		}
+		if nextID == "" {
 			return "", ErrNotFound
 		}
-		curID = res.Files[0].Id
+		curID = nextID
 		m.setCachedDriveFolderID(segKey, curID)
 	}
 	return curID, nil
@@ -327,9 +360,14 @@ func (m *Manager) listDrivePage(ctx context.Context, ch *store.Channel, subPath,
 		}
 		isDir := f.MimeType == driveFolderMimeType
 		size := f.Size
+		name := f.Name
 		if f.MimeType == driveShortcutMimeType && f.ShortcutDetails != nil && f.ShortcutDetails.TargetMimeType == driveFolderMimeType {
 			isDir = true
 			size = 0
+		} else if !isDir {
+			if ext := driveDocExportExt(f.MimeType); ext != "" && !strings.HasSuffix(strings.ToLower(name), ext) {
+				name += ext
+			}
 		}
 		var modTime time.Time
 		if f.ModifiedTime != "" {
@@ -337,13 +375,13 @@ func (m *Manager) listDrivePage(ctx context.Context, ch *store.Channel, subPath,
 				modTime = t.UTC()
 			}
 		}
-		key := f.Name
+		key := name
 		if normDir != "" {
-			key = path.Join(normDir, f.Name)
+			key = path.Join(normDir, name)
 		}
 		entries = append(entries, &EntryMeta{
 			Key:          key,
-			Name:         f.Name,
+			Name:         name,
 			IsDir:        isDir,
 			Size:         size,
 			ETag:         strings.ToLower(f.Md5Checksum),
@@ -358,4 +396,19 @@ func (m *Manager) listDrivePage(ctx context.Context, ch *store.Channel, subPath,
 		HasMore:    res.NextPageToken != "",
 		Total:      -1,
 	}, nil
+}
+
+func driveDocExportExt(mimeType string) string {
+	switch mimeType {
+	case "application/vnd.google-apps.document":
+		return ".docx"
+	case "application/vnd.google-apps.spreadsheet":
+		return ".xlsx"
+	case "application/vnd.google-apps.presentation":
+		return ".pptx"
+	case "application/vnd.google-apps.drawing":
+		return ".svg"
+	default:
+		return ""
+	}
 }

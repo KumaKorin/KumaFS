@@ -120,11 +120,15 @@ func TestSharedMapperAndRcloneConfNewerTokenPreservation(t *testing.T) {
 
 	quota := store.NewDiskQuota(16*1024*1024, 32*1024*1024)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	bm, err := NewManager(filepath.Join(dir, "rclone.conf"), filepath.Join(dir, "tmp"), st, quota, logger)
+	confPath := filepath.Join(dir, "rclone.conf")
+	bm, err := NewManager(confPath, filepath.Join(dir, "tmp"), st, quota, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bm.Close()
+	if _, statErr := os.Stat(confPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected in-memory rclone config not to create %s on disk, err=%v", confPath, statErr)
+	}
 
 	// 1. Two mounts on the same channel share one sqlMapper so rotated refresh tokens propagate immediately.
 	m1 := bm.getOrCreateMapper(ch)

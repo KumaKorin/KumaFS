@@ -256,7 +256,9 @@ export interface SettingsData {
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'KumaFS',
+  };
   if (!(init?.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
   }
@@ -359,6 +361,7 @@ export const api = {
     redirect_uri?: string;
     code_or_url: string;
     scope?: string;
+    state?: string;
   }) =>
     req<{ token_json: string }>('/api/v1/oauth/exchange', {
       method: 'POST',
@@ -394,7 +397,8 @@ export const api = {
     pageSize = 50,
     search = '',
     refresh = false,
-    cursor = ''
+    cursor = '',
+    signal?: AbortSignal
   ) => {
     const qs = new URLSearchParams({
       path,
@@ -414,7 +418,7 @@ export const api = {
       next_cursor?: string;
       has_more?: boolean;
       native_paged?: boolean;
-    }>(`/api/v1/explorer/${encodeURIComponent(bucket)}?${qs.toString()}`);
+    }>(`/api/v1/explorer/${encodeURIComponent(bucket)}?${qs.toString()}`, { signal });
   },
   explorerMkdir: (bucket: string, path: string) =>
     req(`/api/v1/explorer/${encodeURIComponent(bucket)}/mkdir`, {

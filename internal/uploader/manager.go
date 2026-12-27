@@ -44,6 +44,7 @@ type pipeResult struct {
 
 type uploadCoord struct {
 	mu      sync.Mutex
+	pipeMu  sync.Mutex
 	ctx     context.Context
 	cancel  context.CancelFunc
 	flushCh chan struct{}
@@ -51,6 +52,39 @@ type uploadCoord struct {
 	pipeStarted bool
 	pipeWriter  *io.PipeWriter
 	doneCh      chan pipeResult
+}
+
+func (c *uploadCoord) setPipeWriter(pw *io.PipeWriter) {
+	c.pipeMu.Lock()
+	c.pipeWriter = pw
+	c.pipeMu.Unlock()
+}
+
+func (c *uploadCoord) closePipeWithError(err error) {
+	c.pipeMu.Lock()
+	pw := c.pipeWriter
+	c.pipeWriter = nil
+	c.pipeMu.Unlock()
+	if pw != nil {
+		_ = pw.CloseWithError(err)
+	}
+}
+
+func (c *uploadCoord) closePipe() {
+	c.pipeMu.Lock()
+	pw := c.pipeWriter
+	c.pipeWriter = nil
+	c.pipeMu.Unlock()
+	if pw != nil {
+		_ = pw.Close()
+	}
+}
+
+func (c *uploadCoord) getPipeWriter() *io.PipeWriter {
+	c.pipeMu.Lock()
+	pw := c.pipeWriter
+	c.pipeMu.Unlock()
+	return pw
 }
 
 // Manager orchestrates S3 Multipart Uploads over ANY embedded rclone backend
@@ -120,12 +154,8 @@ func (m *Manager) Close() {
 	}
 	m.mu.Unlock()
 	for _, c := range coords {
-		c.mu.Lock()
-		if c.pipeWriter != nil {
-			_ = c.pipeWriter.CloseWithError(errors.New("server shutting down"))
-		}
-		c.mu.Unlock()
 		c.cancel()
+		c.closePipeWithError(errors.New("server shutting down"))
 	}
 	m.bgWG.Wait()
 }
@@ -158,13 +188,8 @@ func (m *Manager) removeCoord(uploadID string) {
 	}
 	m.mu.Unlock()
 	if ok {
-		c.mu.Lock()
-		pw := c.pipeWriter
-		c.mu.Unlock()
-		if pw != nil {
-			_ = pw.CloseWithError(errors.New("upload cancelled"))
-		}
 		c.cancel()
+		c.closePipeWithError(errors.New("upload cancelled"))
 	}
 }
 
@@ -397,15 +422,9 @@ func (m *Manager) AbortMultipartUpload(ctx context.Context, principal *vfs.Princ
 	m.mu.Unlock()
 
 	if exists {
-		coord.mu.Lock()
-		pw := coord.pipeWriter
-		coord.pipeWriter = nil
-		coord.mu.Unlock()
-		if pw != nil {
-			_ = pw.CloseWithError(errors.New("upload aborted"))
-		}
+		// Interrupt blocked flush/PutStream BEFORE waiting on coord.mu to avoid lock-order inversion.
 		coord.cancel()
-		// Wait briefly for in-flight commit/flush holder before wiping spool dir.
+		coord.closePipeWithError(errors.New("upload aborted"))
 		coord.mu.Lock()
 		defer coord.mu.Unlock()
 	}
@@ -489,10 +508,8 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 				return "", nil, ErrUploadNotFound
 			}
 			if !selected[p.PartNumber] {
-				if coord.pipeWriter != nil {
-					_ = coord.pipeWriter.CloseWithError(ErrInvalidPart)
-					<-coord.doneCh
-				}
+				coord.closePipeWithError(ErrInvalidPart)
+				<-coord.doneCh
 				m.finalizeCleanupLocked(ctx, uploadID, coord)
 				return "", nil, fmt.Errorf("%w: already-flushed part %d cannot be omitted", ErrInvalidPart, p.PartNumber)
 			}
@@ -515,13 +532,13 @@ func (m *Manager) CompleteMultipartUpload(ctx context.Context, principal *vfs.Pr
 				continue
 			}
 			if err := m.streamPartIntoPipeLocked(ctx, u, coord, p); err != nil {
-				_ = coord.pipeWriter.CloseWithError(err)
+				coord.closePipeWithError(err)
 				<-coord.doneCh
 				m.finalizeCleanupLocked(ctx, uploadID, coord)
 				return "", nil, err
 			}
 		}
-		_ = coord.pipeWriter.Close()
+		coord.closePipe()
 		res := <-coord.doneCh
 		m.finalizeCleanupLocked(ctx, uploadID, coord)
 		if res.err != nil {
@@ -588,7 +605,7 @@ func (m *Manager) flushAvailableContiguous(ctx context.Context, uploadID string,
 			}
 			pr, pw := io.Pipe()
 			coord.pipeStarted = true
-			coord.pipeWriter = pw
+			coord.setPipeWriter(pw)
 			coord.doneCh = make(chan pipeResult, 1)
 			go func() {
 				meta, etag, perr := m.router.Backend().PutStream(coord.ctx, rm.Fs, rm.Key, pr, -1, u.ContentType, time.Now().UTC())
@@ -605,11 +622,15 @@ func (m *Manager) flushAvailableContiguous(ctx context.Context, uploadID string,
 }
 
 func (m *Manager) streamPartIntoPipeLocked(ctx context.Context, u *store.UploadRecord, coord *uploadCoord, part *store.PartRecord) error {
+	pw := coord.getPipeWriter()
+	if pw == nil {
+		return errors.New("upload pipe closed")
+	}
 	f, err := os.Open(part.TempPath)
 	if err != nil {
 		return fmt.Errorf("open part %d temp file: %w", part.PartNumber, err)
 	}
-	n, copyErr := io.Copy(coord.pipeWriter, f)
+	n, copyErr := io.Copy(pw, f)
 	_ = f.Close()
 	if copyErr != nil {
 		return fmt.Errorf("stream part %d into pipe: %w", part.PartNumber, copyErr)
@@ -695,7 +716,7 @@ func (m *Manager) finalizeCleanupLocked(ctx context.Context, uploadID string, co
 		delete(m.coords, uploadID)
 	}
 	m.mu.Unlock()
-	coord.pipeWriter = nil
+	coord.setPipeWriter(nil)
 	coord.cancel()
 	m.cleanupUploadFiles(uploadID)
 	_ = m.mpStore.DeleteUpload(ctx, uploadID)

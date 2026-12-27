@@ -116,6 +116,9 @@ func runResetAdmin(configPath string) error {
 	if err := st.UpsertAdminUser(context.Background(), cfg.AdminUser, string(hash)); err != nil {
 		return err
 	}
+	if cfg.AdminPassword == "kumafs123" {
+		fmt.Println(`WARNING: ADMIN_PASSWORD not set; reset to default weak password "kumafs123". Please change it immediately.`)
+	}
 	fmt.Printf("Admin user %q password reset successfully.\n", cfg.AdminUser)
 	return nil
 }

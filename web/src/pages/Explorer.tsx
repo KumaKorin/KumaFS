@@ -1,4 +1,4 @@
-import { ChangeEvent, useEffect, useState } from 'react';
+import { ChangeEvent, useEffect, useRef, useState } from 'react';
 import {
   Box,
   Breadcrumbs,
@@ -55,16 +55,27 @@ export default function Explorer({ notify }: Props) {
   const [forceRefresh, setForceRefresh] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    api.mounts().then((ms) => {
-      setMounts(ms);
-      if (ms.length > 0 && !bucket) {
-        setBucket(ms[0].bucket);
-      } else {
+    api
+      .mounts()
+      .then((ms) => {
+        setMounts(ms);
+        if (ms.length > 0 && !bucket) {
+          setBucket(ms[0].bucket);
+        } else {
+          setLoading(false);
+        }
+      })
+      .catch((e: any) => {
+        notify(e.message || '加载挂载列表失败', 'error');
         setLoading(false);
-      }
-    });
+      });
+    return () => {
+      abortRef.current?.abort();
+    };
   }, []);
 
   // Debounce directory filename search input and reset cursor pagination
@@ -90,9 +101,14 @@ export default function Explorer({ notify }: Props) {
     cursor: string
   ) => {
     if (!b) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
-      const res = await api.explorerList(b, p, pg + 1, ps, q, refresh, cursor);
+      const res = await api.explorerList(b, p, pg + 1, ps, q, refresh, cursor, controller.signal);
+      if (seq !== reqSeqRef.current) return;
       setEntries(res.entries || []);
       const isNative = Boolean(res.native_paged) || (res.total ?? 0) < 0;
       setNativePaged(isNative);
@@ -108,10 +124,13 @@ export default function Explorer({ notify }: Props) {
         });
       }
     } catch (e: any) {
+      if (e?.name === 'AbortError' || seq !== reqSeqRef.current) return;
       notify(e.message, 'error');
     } finally {
-      setLoading(false);
-      setForceRefresh(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+        setForceRefresh(false);
+      }
     }
   };
 

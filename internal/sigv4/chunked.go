@@ -55,7 +55,11 @@ func WrapBody(r *http.Request) io.Reader {
 				expectedLen = n
 			}
 		}
-		return newAWSChunkedReaderWithLimit(r.Body, expectedLen)
+		var sc *StreamSignContext
+		if headerSHA == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
+			sc = StreamSignContextFromRequest(r)
+		}
+		return newAWSChunkedReaderWithOptions(r.Body, expectedLen, sc)
 	}
 	expected := headerSHA
 	if expected == "" {
@@ -133,23 +137,57 @@ func (s *sha256VerifyReader) Verify() error {
 	return s.verifyErr
 }
 
+const emptyPayloadSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 type awsChunkedReader struct {
-	br          *bufio.Reader
-	remaining   int64
-	decoded     int64
-	maxDecoded  int64 // >= 0 enforces X-Amz-Decoded-Content-Length
-	eof         bool
+	br           *bufio.Reader
+	remaining    int64
+	decoded      int64
+	maxDecoded   int64 // >= 0 enforces X-Amz-Decoded-Content-Length
+	eof          bool
+	verifyErr    error
+	streamCtx    *StreamSignContext
+	prevSig      string
+	curChunkSig  string
+	curChunkHash hash.Hash
 }
 
 func NewAWSChunkedReader(r io.Reader) io.Reader {
-	return newAWSChunkedReaderWithLimit(r, -1)
+	return newAWSChunkedReaderWithOptions(r, -1, nil)
 }
 
-func newAWSChunkedReaderWithLimit(r io.Reader, maxDecoded int64) io.Reader {
-	return &awsChunkedReader{
+func newAWSChunkedReaderWithOptions(r io.Reader, maxDecoded int64, sc *StreamSignContext) io.Reader {
+	cr := &awsChunkedReader{
 		br:         bufio.NewReaderSize(r, 64*1024),
 		maxDecoded: maxDecoded,
+		streamCtx:  sc,
 	}
+	if sc != nil {
+		cr.prevSig = strings.ToLower(sc.PrevSig)
+	}
+	return cr
+}
+
+func (c *awsChunkedReader) Verify() error {
+	if !c.eof {
+		if c.verifyErr != nil {
+			return c.verifyErr
+		}
+		return io.ErrUnexpectedEOF
+	}
+	return c.verifyErr
+}
+
+func computeChunkSignature(sc *StreamSignContext, prevSig, chunkSHA256 string) string {
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256-PAYLOAD",
+		sc.AmzDate,
+		sc.Scope,
+		prevSig,
+		emptyPayloadSHA256,
+		chunkSHA256,
+	}, "\n")
+	return hex.EncodeToString(hmacSHA256(sc.SigningKey, stringToSign))
 }
 
 const (
@@ -172,44 +210,89 @@ func readLineBounded(br *bufio.Reader, maxBytes int) (string, error) {
 	}
 }
 
+func (c *awsChunkedReader) fail(err error) (int, error) {
+	if c.verifyErr == nil {
+		c.verifyErr = err
+	}
+	return 0, c.verifyErr
+}
+
 func (c *awsChunkedReader) Read(p []byte) (int, error) {
 	if c.eof {
+		if c.verifyErr != nil {
+			return 0, c.verifyErr
+		}
 		return 0, io.EOF
+	}
+	if c.verifyErr != nil {
+		return 0, c.verifyErr
 	}
 	if c.remaining == 0 {
 		line, err := readLineBounded(c.br, maxChunkHeaderLineBytes)
 		if err != nil {
-			if err == io.EOF && strings.TrimSpace(line) == "" {
-				c.eof = true
-				return 0, io.EOF
+			if errors.Is(err, io.EOF) {
+				return c.fail(io.ErrUnexpectedEOF)
 			}
-			return 0, fmt.Errorf("read aws-chunked header: %w", err)
+			return c.fail(fmt.Errorf("read aws-chunked header: %w", err))
 		}
 		line = strings.TrimRight(line, "\r\n")
+		chunkSig := ""
+		sizePart := line
 		if semi := strings.IndexByte(line, ';'); semi >= 0 {
-			line = line[:semi]
+			sizePart = line[:semi]
+			for _, ext := range strings.Split(line[semi+1:], ";") {
+				ext = strings.TrimSpace(ext)
+				if strings.HasPrefix(ext, "chunk-signature=") {
+					chunkSig = strings.ToLower(strings.TrimPrefix(ext, "chunk-signature="))
+				}
+			}
 		}
-		chunkSize, err := strconv.ParseInt(strings.TrimSpace(line), 16, 64)
+		chunkSize, err := strconv.ParseInt(strings.TrimSpace(sizePart), 16, 64)
 		if err != nil || chunkSize < 0 {
-			return 0, fmt.Errorf("invalid aws-chunked size %q: %w", line, err)
+			return c.fail(fmt.Errorf("invalid aws-chunked size %q: %w", sizePart, err))
+		}
+		if c.streamCtx != nil {
+			if chunkSig == "" {
+				return c.fail(ErrSignatureMismatch)
+			}
+			c.curChunkSig = chunkSig
 		}
 		if chunkSize == 0 {
+			if c.streamCtx != nil {
+				want := computeChunkSignature(c.streamCtx, c.prevSig, emptyPayloadSHA256)
+				if !hmac.Equal([]byte(c.curChunkSig), []byte(want)) {
+					return c.fail(ErrSignatureMismatch)
+				}
+				c.prevSig = c.curChunkSig
+				c.curChunkSig = ""
+			}
+			terminated := false
 			for i := 0; i < maxChunkTrailerLines; i++ {
 				tline, terr := readLineBounded(c.br, maxChunkHeaderLineBytes)
 				if terr != nil {
-					if terr == io.EOF {
-						break
+					if errors.Is(terr, io.EOF) {
+						return c.fail(io.ErrUnexpectedEOF)
 					}
-					return 0, fmt.Errorf("read aws-chunked trailer: %w", terr)
+					return c.fail(fmt.Errorf("read aws-chunked trailer: %w", terr))
 				}
 				if strings.TrimRight(tline, "\r\n") == "" {
+					terminated = true
 					break
 				}
+			}
+			if !terminated {
+				return c.fail(fmt.Errorf("aws-chunked trailer exceeds limit (%d lines)", maxChunkTrailerLines))
+			}
+			if c.maxDecoded >= 0 && c.decoded != c.maxDecoded {
+				return c.fail(fmt.Errorf("aws-chunked decoded length mismatch: got %d, expected %d", c.decoded, c.maxDecoded))
 			}
 			c.eof = true
 			return 0, io.EOF
 		}
 		c.remaining = chunkSize
+		if c.streamCtx != nil {
+			c.curChunkHash = sha256.New()
+		}
 	}
 
 	toRead := int64(len(p))
@@ -217,14 +300,52 @@ func (c *awsChunkedReader) Read(p []byte) (int, error) {
 		toRead = c.remaining
 	}
 	n, err := c.br.Read(p[:toRead])
+	if n > 0 && c.curChunkHash != nil {
+		_, _ = c.curChunkHash.Write(p[:n])
+	}
 	c.remaining -= int64(n)
 	c.decoded += int64(n)
 	if c.maxDecoded >= 0 && c.decoded > c.maxDecoded {
-		return n, fmt.Errorf("aws-chunked payload exceeds x-amz-decoded-content-length (%d)", c.maxDecoded)
+		c.verifyErr = fmt.Errorf("aws-chunked payload exceeds x-amz-decoded-content-length (%d)", c.maxDecoded)
+		return n, c.verifyErr
+	}
+	if errors.Is(err, io.EOF) {
+		c.verifyErr = io.ErrUnexpectedEOF
+		return n, io.ErrUnexpectedEOF
 	}
 	if c.remaining == 0 && err == nil {
-		if cr, rerr := c.br.ReadByte(); rerr == nil && cr == '\r' {
-			_, _ = c.br.ReadByte()
+		b1, rerr1 := c.br.ReadByte()
+		if rerr1 != nil {
+			if errors.Is(rerr1, io.EOF) {
+				c.verifyErr = io.ErrUnexpectedEOF
+				return n, io.ErrUnexpectedEOF
+			}
+			c.verifyErr = fmt.Errorf("read aws-chunked delimiter: %w", rerr1)
+			return n, c.verifyErr
+		}
+		b2, rerr2 := c.br.ReadByte()
+		if rerr2 != nil {
+			if errors.Is(rerr2, io.EOF) {
+				c.verifyErr = io.ErrUnexpectedEOF
+				return n, io.ErrUnexpectedEOF
+			}
+			c.verifyErr = fmt.Errorf("read aws-chunked delimiter: %w", rerr2)
+			return n, c.verifyErr
+		}
+		if b1 != '\r' || b2 != '\n' {
+			c.verifyErr = fmt.Errorf("malformed aws-chunked delimiter")
+			return n, c.verifyErr
+		}
+		if c.streamCtx != nil && c.curChunkHash != nil {
+			chunkSum := hex.EncodeToString(c.curChunkHash.Sum(nil))
+			want := computeChunkSignature(c.streamCtx, c.prevSig, chunkSum)
+			if !hmac.Equal([]byte(c.curChunkSig), []byte(want)) {
+				c.verifyErr = ErrSignatureMismatch
+				return n, ErrSignatureMismatch
+			}
+			c.prevSig = c.curChunkSig
+			c.curChunkSig = ""
+			c.curChunkHash = nil
 		}
 	}
 	return n, err
