@@ -379,13 +379,17 @@ func (m *Manager) listDrivePage(ctx context.Context, ch *store.Channel, subPath,
 		if normDir != "" {
 			key = path.Join(normDir, name)
 		}
+		ct := f.MimeType
+		if !isDir {
+			ct = ResolveContentType(ct, name)
+		}
 		entries = append(entries, &EntryMeta{
 			Key:          key,
 			Name:         name,
 			IsDir:        isDir,
 			Size:         size,
 			ETag:         strings.ToLower(f.Md5Checksum),
-			ContentType:  f.MimeType,
+			ContentType:  ct,
 			LastModified: modTime,
 		})
 	}

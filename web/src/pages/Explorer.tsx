@@ -39,6 +39,26 @@ interface Props {
   notify: (msg: string, severity?: 'success' | 'error' | 'info') => void;
 }
 
+const PREVIEWABLE_EXTS = new Set([
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp',
+  '.mp4', '.m4v', '.webm', '.mov', '.mkv',
+  '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wav', '.flac',
+  '.pdf', '.txt', '.md', '.log',
+]);
+
+function isPreviewableEntry(entry: EntryMeta): boolean {
+  if (entry.is_dir) return false;
+  const ct = (entry.content_type || '').split(';')[0].trim().toLowerCase();
+  if ((ct.startsWith('image/') && !ct.startsWith('image/svg')) || ct.startsWith('video/') || ct.startsWith('audio/') || ct === 'application/pdf' || ct === 'text/plain') {
+    return true;
+  }
+  const dot = entry.name.lastIndexOf('.');
+  if (dot >= 0 && PREVIEWABLE_EXTS.has(entry.name.slice(dot).toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
 export default function Explorer({ notify }: Props) {
   const [mounts, setMounts] = useState<Mount[]>([]);
   const [bucket, setBucket] = useState('');
@@ -317,6 +337,18 @@ export default function Explorer({ notify }: Props) {
                               )}
                               {entry.is_dir ? (
                                 <Link component="button" underline="hover" fontWeight={500} onClick={() => navigatePath(entry.key)}>
+                                  {entry.name}
+                                </Link>
+                              ) : isPreviewableEntry(entry) ? (
+                                <Link
+                                  component="a"
+                                  href={`/api/v1/explorer/${encodeURIComponent(bucket)}/download?path=${encodeURIComponent(entry.key)}&inline=1`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  underline="hover"
+                                  color="inherit"
+                                  variant="body2"
+                                >
                                   {entry.name}
                                 </Link>
                               ) : (

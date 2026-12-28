@@ -1680,27 +1680,111 @@ func (s *Server) handleExplorerUpload(w http.ResponseWriter, r *http.Request, u 
 	writeJSON(w, http.StatusOK, map[string]any{"meta": meta, "etag": etag})
 }
 
+func parseExplorerRange(raw string) (start, end int64, ok bool, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return -1, -1, false, nil
+	}
+	if !strings.HasPrefix(raw, "bytes=") {
+		return -1, -1, false, fmt.Errorf("unsupported range unit")
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(raw, "bytes="))
+	if strings.Contains(spec, ",") {
+		return -1, -1, false, fmt.Errorf("multiple ranges not supported")
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return -1, -1, false, fmt.Errorf("invalid range")
+	}
+	left, right := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	if left == "" {
+		suf, e := strconv.ParseInt(right, 10, 64)
+		if e != nil || suf <= 0 {
+			return -1, -1, false, fmt.Errorf("invalid suffix range")
+		}
+		return -1, suf, true, nil
+	}
+	st, e := strconv.ParseInt(left, 10, 64)
+	if e != nil || st < 0 {
+		return -1, -1, false, fmt.Errorf("invalid range start")
+	}
+	if right == "" {
+		return st, -1, true, nil
+	}
+	en, e := strconv.ParseInt(right, 10, 64)
+	if e != nil || en < st {
+		return -1, -1, false, fmt.Errorf("invalid range end")
+	}
+	return st, en, true, nil
+}
+
+func isSafeExplorerInlineType(ct string) bool {
+	base := strings.ToLower(strings.TrimSpace(ct))
+	if semi := strings.IndexByte(base, ';'); semi >= 0 {
+		base = strings.TrimSpace(base[:semi])
+	}
+	if strings.HasPrefix(base, "image/") && !strings.HasPrefix(base, "image/svg") {
+		return true
+	}
+	return strings.HasPrefix(base, "video/") || strings.HasPrefix(base, "audio/") || base == "application/pdf" || base == "text/plain"
+}
+
 func (s *Server) handleExplorerDownload(w http.ResponseWriter, r *http.Request, u *store.AdminUser) {
 	bucket := r.PathValue("bucket")
 	if _, ok := s.ensureBucketAccess(w, r, u, bucket); !ok {
 		return
 	}
+	rangeStart, rangeEnd, hasRange, rangeErr := parseExplorerRange(r.Header.Get("Range"))
+	if rangeErr != nil {
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	if !hasRange {
+		rangeStart, rangeEnd = -1, -1
+	}
+
 	rel := r.URL.Query().Get("path")
-	rc, meta, _, _, length, err := s.router.OpenStream(r.Context(), nil, bucket, rel, -1, -1)
+	rc, meta, isPartial, contentRange, length, err := s.router.OpenStream(r.Context(), nil, bucket, rel, rangeStart, rangeEnd)
 	if err != nil {
+		if errors.Is(err, backend.ErrInvalidRange) {
+			if meta != nil {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
+			}
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
 	defer rc.Close()
 
+	inlineReq := r.URL.Query().Get("inline")
+	wantInline := inlineReq == "1" || strings.EqualFold(inlineReq, "true")
+
 	safeASCII := strings.NewReplacer(`"`, `_`, `\`, `_`, "\r", "", "\n", "").Replace(meta.Name)
 	filename := url.PathEscape(meta.Name)
-	w.Header().Set("Content-Type", meta.ContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, safeASCII, filename))
+	ct := meta.ContentType
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if wantInline && isSafeExplorerInlineType(ct) {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"; filename*=UTF-8''%s`, safeASCII, filename))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+	} else {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, safeASCII, filename))
+	}
+	status := http.StatusOK
+	if isPartial {
+		status = http.StatusPartialContent
+		w.Header().Set("Content-Range", contentRange)
+	}
 	if length >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	}
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = io.Copy(w, rc)
 }
 

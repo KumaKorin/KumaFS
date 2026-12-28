@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -107,6 +108,21 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, p *vfs.
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
+	streamReader := io.Reader(rc)
+	if q.Get("response-content-type") == "" && backend.IsGenericContentType(ct) && !isPartial && length != 0 {
+		var sniff [512]byte
+		n, rerr := io.ReadFull(rc, sniff[:])
+		if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			st, code := s.writeRouterErr(w, r, rerr, reqID)
+			return st, 0, code
+		}
+		if n > 0 {
+			if detected := http.DetectContentType(sniff[:n]); isSafeSniffedMediaType(detected) {
+				ct = detected
+			}
+			streamReader = io.MultiReader(bytes.NewReader(sniff[:n]), rc)
+		}
+	}
 	if override := q.Get("response-content-type"); override != "" {
 		ct = override
 	}
@@ -145,8 +161,19 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, p *vfs.
 	defer s.router.Metrics().EndTransfer(transfer)
 
 	w.WriteHeader(status)
-	sent := streamCopy(w, rc, transfer)
+	sent := streamCopy(w, streamReader, transfer)
 	return status, sent, ""
+}
+
+func isSafeSniffedMediaType(ct string) bool {
+	base := strings.ToLower(strings.TrimSpace(ct))
+	if semi := strings.IndexByte(base, ';'); semi >= 0 {
+		base = strings.TrimSpace(base[:semi])
+	}
+	if strings.HasPrefix(base, "image/") && !strings.HasPrefix(base, "image/svg") {
+		return true
+	}
+	return strings.HasPrefix(base, "video/") || strings.HasPrefix(base, "audio/") || base == "application/pdf"
 }
 
 func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, p *vfs.Principal, bucket, key, reqID string) (int, int64, string) {

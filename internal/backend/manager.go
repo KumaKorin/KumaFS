@@ -645,7 +645,7 @@ func (m *Manager) CanStreamUnknownSize(f fs.Fs) bool {
 
 // PutStream writes an object stream to f, computing MD5 ETag on the fly.
 // If size < 0 and the backend lacks PutStream, it spools cleanly to TempDir under DiskQuota.
-func (m *Manager) PutStream(ctx context.Context, f fs.Fs, relPath string, r io.Reader, size int64, _ string, modTime time.Time) (*EntryMeta, string, error) {
+func (m *Manager) PutStream(ctx context.Context, f fs.Fs, relPath string, r io.Reader, size int64, contentType string, modTime time.Time) (*EntryMeta, string, error) {
 	relPath = NormalizeRelPath(relPath)
 	if relPath == "" {
 		return nil, "", ErrIsDir
@@ -653,12 +653,13 @@ func (m *Manager) PutStream(ctx context.Context, f fs.Fs, relPath string, r io.R
 	if modTime.IsZero() {
 		modTime = time.Now().UTC()
 	}
+	resolvedCT := ResolveContentType(contentType, relPath)
 
 	hasher := md5.New()
 	tr := io.TeeReader(r, hasher)
 
 	if size >= 0 {
-		srcInfo := object.NewStaticObjectInfo(relPath, modTime, size, true, nil, f)
+		srcInfo := object.NewStaticObjectInfo(relPath, modTime, size, true, nil, f).WithMimeType(resolvedCT)
 		obj, err := f.Put(ctx, tr, srcInfo)
 		if err != nil {
 			return nil, "", err
@@ -673,7 +674,7 @@ func (m *Manager) PutStream(ctx context.Context, f fs.Fs, relPath string, r io.R
 
 	// Unknown length: prefer native PutStream
 	if putStream := f.Features().PutStream; putStream != nil {
-		srcInfo := object.NewStaticObjectInfo(relPath, modTime, -1, true, nil, f)
+		srcInfo := object.NewStaticObjectInfo(relPath, modTime, -1, true, nil, f).WithMimeType(resolvedCT)
 		obj, err := putStream(ctx, tr, srcInfo)
 		if err != nil {
 			return nil, "", err
@@ -710,7 +711,7 @@ func (m *Manager) PutStream(ctx context.Context, f fs.Fs, relPath string, r io.R
 	if _, err := tf.Seek(0, io.SeekStart); err != nil {
 		return nil, "", err
 	}
-	srcInfo := object.NewStaticObjectInfo(relPath, modTime, written, true, nil, f)
+	srcInfo := object.NewStaticObjectInfo(relPath, modTime, written, true, nil, f).WithMimeType(resolvedCT)
 	obj, err := f.Put(ctx, tf, srcInfo)
 	if err != nil {
 		return nil, "", err
@@ -858,10 +859,7 @@ func objectToMeta(ctx context.Context, obj fs.Object) *EntryMeta {
 		etag = fmt.Sprintf("%x-%x", mod.UnixNano(), size)
 	}
 
-	ct := fs.MimeType(ctx, obj)
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
+	ct := ResolveContentType(fs.MimeType(ctx, obj), key)
 	return &EntryMeta{
 		Key:          key,
 		Name:         path.Base(key),

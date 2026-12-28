@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -212,5 +213,71 @@ func TestCSRFGuardCORSXMLOAuthStateAndLogoutRevocation(t *testing.T) {
 	uReloaded, err := st.GetUserByID(context.Background(), admin.ID)
 	if err != nil || uReloaded.TokenVersion < 2 {
 		t.Fatalf("expected token_version >= 2 after logout, got %+v err=%v", uReloaded, err)
+	}
+}
+
+func TestExplorerInlinePreviewRangeAndXSSSafety(t *testing.T) {
+	srv, st, admin, _ := setupAdminSecurityTest(t)
+	adminTok := srv.signToken(admin)
+	ch, err := st.GetChannel(context.Background(), "ch-admin-local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ch.RootPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ch.RootPath, "vid.mp4"), []byte("0123456789abcdef"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ch.RootPath, "evil.html"), []byte("<script>alert(1)</script>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ch.RootPath, "evil.svg"), []byte("<svg onload=alert(1)></svg>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inline MP4 preview returns video/mp4 + inline disposition + nosniff + Accept-Ranges
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/explorer/admin-bkt/download?path=vid.mp4&inline=1", nil)
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for inline mp4, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "video/mp4" {
+		t.Fatalf("expected Content-Type video/mp4, got %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "inline;") {
+		t.Fatalf("expected inline Content-Disposition, got %q", cd)
+	}
+	if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options nosniff, got %q", xcto)
+	}
+	if ar := rec.Header().Get("Accept-Ranges"); ar != "bytes" {
+		t.Fatalf("expected Accept-Ranges bytes, got %q", ar)
+	}
+
+	// Range request returns 206 Partial Content with exact slice
+	rReq := httptest.NewRequest(http.MethodGet, "/api/v1/explorer/admin-bkt/download?path=vid.mp4&inline=1", nil)
+	rReq.Header.Set("Authorization", "Bearer "+adminTok)
+	rReq.Header.Set("Range", "bytes=0-3")
+	rRec := httptest.NewRecorder()
+	srv.ServeHTTP(rRec, rReq)
+	if rRec.Code != http.StatusPartialContent || rRec.Body.String() != "0123" || rRec.Header().Get("Content-Range") != "bytes 0-3/16" {
+		t.Fatalf("unexpected Range response: code=%d body=%q range=%q", rRec.Code, rRec.Body.String(), rRec.Header().Get("Content-Range"))
+	}
+
+	// Dangerous active content types ALWAYS force attachment even with inline=1
+	for _, name := range []string{"evil.html", "evil.svg"} {
+		xReq := httptest.NewRequest(http.MethodGet, "/api/v1/explorer/admin-bkt/download?path="+name+"&inline=1", nil)
+		xReq.Header.Set("Authorization", "Bearer "+adminTok)
+		xRec := httptest.NewRecorder()
+		srv.ServeHTTP(xRec, xReq)
+		if xRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d", name, xRec.Code)
+		}
+		if cd := xRec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+			t.Fatalf("expected attachment Content-Disposition for %s even with inline=1, got %q", name, cd)
+		}
 	}
 }

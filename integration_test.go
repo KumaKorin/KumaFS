@@ -1749,6 +1749,66 @@ func TestSecurityHardeningIntegration(t *testing.T) {
 	}
 }
 
+func TestS3ContentTypeAndSafeSniffing(t *testing.T) {
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	psClient := newS3Client(env.s3HTTP.URL, env.rwAK, env.rwSK, true, "")
+
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	htmlBytes := []byte("<!DOCTYPE html><html><body>hi</body></html>")
+	cases := []struct {
+		key    string
+		body   []byte
+		wantCT string
+	}{
+		{"clip.mp4", []byte("fake-mp4-data"), "video/mp4"},
+		{"pic.png", pngBytes, "image/png"},
+		{"noext-image", pngBytes, "image/png"},
+		{"noext-html", htmlBytes, "application/octet-stream"},
+	}
+
+	for _, tc := range cases {
+		if _, err := psClient.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:      aws.String("media"),
+			Key:         aws.String(tc.key),
+			Body:        bytes.NewReader(tc.body),
+			ContentType: aws.String("application/octet-stream"),
+		}); err != nil {
+			t.Fatalf("PutObject %s failed: %v", tc.key, err)
+		}
+	}
+
+	for _, tc := range cases {
+		getOut, err := psClient.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String("media"),
+			Key:    aws.String(tc.key),
+		})
+		if err != nil {
+			t.Fatalf("GetObject %s failed: %v", tc.key, err)
+		}
+		gotBody, _ := io.ReadAll(getOut.Body)
+		_ = getOut.Body.Close()
+		if !bytes.Equal(gotBody, tc.body) {
+			t.Fatalf("GetObject %s body mismatch: got %d bytes want %d bytes", tc.key, len(gotBody), len(tc.body))
+		}
+		if gotCT := aws.ToString(getOut.ContentType); gotCT != tc.wantCT {
+			t.Fatalf("GetObject %s Content-Type = %q, want %q", tc.key, gotCT, tc.wantCT)
+		}
+		if tc.key == "clip.mp4" || tc.key == "pic.png" {
+			headOut, herr := psClient.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: aws.String("media"),
+				Key:    aws.String(tc.key),
+			})
+			if herr != nil {
+				t.Fatalf("HeadObject %s failed: %v", tc.key, herr)
+			}
+			if gotCT := aws.ToString(headOut.ContentType); gotCT != tc.wantCT {
+				t.Fatalf("HeadObject %s Content-Type = %q, want %q", tc.key, gotCT, tc.wantCT)
+			}
+		}
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
