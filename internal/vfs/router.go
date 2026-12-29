@@ -239,6 +239,59 @@ func (r *Router) DeleteObject(ctx context.Context, p *Principal, bucket, key str
 	return err
 }
 
+// DeleteS3Object deletes an S3 object (or trailing-slash directory marker) idempotently,
+// and optionally prunes empty ancestor directories on directory-based backends (FTP, SFTP, Local, Drive, etc.).
+func (r *Router) DeleteS3Object(ctx context.Context, p *Principal, bucket, rawKey string, pruneParents bool) error {
+	rm, err := r.Resolve(ctx, p, bucket, rawKey, true)
+	if err != nil {
+		return err
+	}
+	isDirMarker := strings.HasSuffix(strings.TrimSpace(strings.ReplaceAll(rawKey, "\\", "/")), "/")
+	triedRmdir := false
+	err = r.backend.DeleteObject(ctx, rm.Fs, rm.Key, true)
+	if errors.Is(err, backend.ErrIsDir) {
+		if isDirMarker && rm.Key != "" {
+			triedRmdir = true
+			if rerr := r.backend.Rmdir(ctx, rm.Fs, rm.Key); rerr != nil && !errors.Is(rerr, fs.ErrorDirectoryNotEmpty) && !errors.Is(rerr, fs.ErrorDirNotFound) {
+				return rerr
+			}
+		}
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+	if isDirMarker && !triedRmdir && rm.Key != "" {
+		if rerr := r.backend.Rmdir(ctx, rm.Fs, rm.Key); rerr != nil && !errors.Is(rerr, fs.ErrorDirectoryNotEmpty) && !errors.Is(rerr, fs.ErrorDirNotFound) {
+			return rerr
+		}
+	}
+	if pruneParents {
+		allowFn := func(dir string) bool { return p == nil || p.CanAccess(bucket, dir, true) }
+		_ = r.backend.PruneEmptyParents(ctx, rm.Fs, []string{rawKey}, allowFn)
+	}
+	if rm.Channel.Provider == "drive" {
+		r.backend.InvalidateDriveFolderCache(rm.Channel.ID)
+	}
+	return nil
+}
+
+// PruneEmptyParents batches empty-directory cleanup after S3 DeleteObjects.
+func (r *Router) PruneEmptyParents(ctx context.Context, p *Principal, bucket string, rawKeys []string) {
+	if len(rawKeys) == 0 {
+		return
+	}
+	rm, err := r.Resolve(ctx, p, bucket, rawKeys[0], true)
+	if err != nil {
+		return
+	}
+	allowFn := func(dir string) bool { return p == nil || p.CanAccess(bucket, dir, true) }
+	removed := r.backend.PruneEmptyParents(ctx, rm.Fs, rawKeys, allowFn)
+	if removed > 0 && rm.Channel.Provider == "drive" {
+		r.backend.InvalidateDriveFolderCache(rm.Channel.ID)
+	}
+}
+
 func (r *Router) RemoveAll(ctx context.Context, p *Principal, bucket, key string) error {
 	rm, err := r.Resolve(ctx, p, bucket, key, true)
 	if err != nil {

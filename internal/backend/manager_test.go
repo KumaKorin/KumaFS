@@ -162,3 +162,81 @@ func TestSharedMapperAndRcloneConfNewerTokenPreservation(t *testing.T) {
 		t.Fatalf("expected SyncRcloneConfig to preserve fresher token from rclone.conf, got %q err=%v", afterSync.Config["token"], err)
 	}
 }
+
+func TestPruneEmptyParents(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(dir, "prune.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rootDir := filepath.Join(dir, "storage")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ch := &store.Channel{
+		ID:       "ch-prune",
+		Name:     "local-prune",
+		Provider: "local",
+		RootPath: rootDir,
+		Config:   map[string]string{},
+		Enabled:  true,
+		Status:   "healthy",
+	}
+	if err := st.CreateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	quota := store.NewDiskQuota(16<<20, 32<<20)
+	bm, err := NewManager(filepath.Join(dir, "rclone.conf"), filepath.Join(dir, "tmp"), st, quota, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bm.Close()
+
+	f, err := bm.GetFs(ctx, ch, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create nested empty dirs a/b/c, a non-empty sibling keep/sub, and a prefix-scoped tree tenant/sub/leaf
+	for _, p := range []string{"a/b/c", "keep/sub", "tenant/sub/leaf"} {
+		if err := os.MkdirAll(filepath.Join(rootDir, filepath.FromSlash(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "keep", "stay.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prune a/b/c/file.txt and keep/sub/file.txt -> a/b/c, a/b, a, keep/sub removed; keep and rootDir remain
+	removed := bm.PruneEmptyParents(ctx, f, []string{"a/b/c/file.txt", "keep/sub/file.txt"}, nil)
+	if removed != 4 {
+		t.Fatalf("expected 4 empty directories removed, got %d", removed)
+	}
+	for _, gone := range []string{"a/b/c", "a/b", "a", "keep/sub"} {
+		if _, err := os.Stat(filepath.Join(rootDir, filepath.FromSlash(gone))); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed, stat err=%v", gone, err)
+		}
+	}
+	for _, stay := range []string{"", "keep"} {
+		if _, err := os.Stat(filepath.Join(rootDir, filepath.FromSlash(stay))); err != nil {
+			t.Fatalf("expected %q to remain, stat err=%v", stay, err)
+		}
+	}
+
+	// Respect allowDir boundary: only tenant/sub/* allowed -> tenant/sub/leaf and tenant/sub removed, tenant remains
+	removed = bm.PruneEmptyParents(ctx, f, []string{"tenant/sub/leaf/file.txt"}, func(d string) bool {
+		return d == "tenant/sub" || d == "tenant/sub/leaf"
+	})
+	if removed != 2 {
+		t.Fatalf("expected 2 prefix-allowed directories removed, got %d", removed)
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, "tenant", "sub")); !os.IsNotExist(err) {
+		t.Fatalf("expected tenant/sub removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, "tenant")); err != nil {
+		t.Fatalf("expected ancestor tenant outside allowDir to remain, err=%v", err)
+	}
+}

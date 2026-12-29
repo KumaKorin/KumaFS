@@ -392,12 +392,13 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, p *
 	}
 
 	res := DeleteObjectsResult{Xmlns: s3XMLNS}
+	var deletedKeys []string
 	for _, item := range req.Objects {
 		key := strings.TrimPrefix(item.Key, "/")
 		if key == "" {
 			continue
 		}
-		if err := s.router.DeleteObject(r.Context(), p, bucket, key, true); err != nil {
+		if err := s.router.DeleteS3Object(r.Context(), p, bucket, key, false); err != nil {
 			code := "InternalError"
 			if errors.Is(err, vfs.ErrForbidden) || errors.Is(err, vfs.ErrReadOnlyMount) {
 				code = "AccessDenied"
@@ -405,9 +406,13 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, p *
 			res.Errors = append(res.Errors, DeleteError{Key: item.Key, Code: code, Message: err.Error()})
 			continue
 		}
+		deletedKeys = append(deletedKeys, key)
 		if !req.Quiet {
 			res.Deleted = append(res.Deleted, DeletedObject{Key: item.Key})
 		}
+	}
+	if len(deletedKeys) > 0 {
+		s.router.PruneEmptyParents(r.Context(), p, bucket, deletedKeys)
 	}
 	s.writeXML(w, http.StatusOK, res)
 	return http.StatusOK, ""

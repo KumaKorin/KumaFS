@@ -208,7 +208,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, p *vfs.
 	meta, etag, err := s.router.PutStream(r.Context(), p, bucket, key, cr, decodedLen, ct, time.Now().UTC())
 	if err == nil && pv != nil {
 		if verr := pv.Verify(); verr != nil {
-			_ = s.router.DeleteObject(r.Context(), p, bucket, key, true)
+			_ = s.router.DeleteS3Object(r.Context(), p, bucket, key, true)
 			err = verr
 		}
 	}
@@ -269,7 +269,7 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, p *vfs
 }
 
 func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, p *vfs.Principal, bucket, key, reqID string) (int, string) {
-	if err := s.router.DeleteObject(r.Context(), p, bucket, key, true); err != nil {
+	if err := s.router.DeleteS3Object(r.Context(), p, bucket, key, true); err != nil {
 		return s.writeRouterErr(w, r, err, reqID)
 	}
 	w.WriteHeader(http.StatusNoContent)

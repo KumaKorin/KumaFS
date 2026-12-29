@@ -730,6 +730,102 @@ func (m *Manager) Mkdir(ctx context.Context, f fs.Fs, dirPath string) error {
 	return f.Mkdir(ctx, dirPath)
 }
 
+// Rmdir removes a single empty directory at dirPath relative to f.
+// Mount root ("") and missing directories are treated as no-ops.
+func (m *Manager) Rmdir(ctx context.Context, f fs.Fs, dirPath string) error {
+	dirPath = NormalizeRelPath(dirPath)
+	if dirPath == "" {
+		return nil
+	}
+	if !f.Features().CanHaveEmptyDirectories {
+		return nil
+	}
+	if err := f.Rmdir(ctx, dirPath); err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func parentRelDir(p string) string {
+	d := path.Dir(p)
+	if d == "." || d == "/" {
+		return ""
+	}
+	return d
+}
+
+// PruneEmptyParents removes empty ancestor directories for rawKeys on backends that support empty dirs.
+// It stops at the mount root and respects allowDir when provided.
+// Candidate directories are processed deepest-first and non-empty branches short-circuit ancestor checks.
+func (m *Manager) PruneEmptyParents(ctx context.Context, f fs.Fs, rawKeys []string, allowDir func(dir string) bool) int {
+	if len(rawKeys) == 0 || !f.Features().CanHaveEmptyDirectories {
+		return 0
+	}
+	candidates := make(map[string]struct{})
+	for _, raw := range rawKeys {
+		trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		hasTrailingSlash := strings.HasSuffix(trimmed, "/")
+		norm := NormalizeRelPath(raw)
+		if norm == "" {
+			continue
+		}
+		dir := parentRelDir(norm)
+		if hasTrailingSlash {
+			dir = norm
+		}
+		for dir != "" {
+			if allowDir != nil && !allowDir(dir) {
+				break
+			}
+			candidates[dir] = struct{}{}
+			dir = parentRelDir(dir)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	dirs := make([]string, 0, len(candidates))
+	for d := range candidates {
+		dirs = append(dirs, d)
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		ci := strings.Count(dirs[i], "/")
+		cj := strings.Count(dirs[j], "/")
+		if ci != cj {
+			return ci > cj
+		}
+		if len(dirs[i]) != len(dirs[j]) {
+			return len(dirs[i]) > len(dirs[j])
+		}
+		return dirs[i] < dirs[j]
+	})
+
+	nonEmpty := make(map[string]bool)
+	removed := 0
+	for _, dir := range dirs {
+		if nonEmpty[dir] {
+			continue
+		}
+		err := f.Rmdir(ctx, dir)
+		if err == nil {
+			removed++
+			continue
+		}
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			continue
+		}
+		// Directory is non-empty or cannot be removed: skip its ancestors to avoid redundant backend calls.
+		for cur := dir; cur != ""; cur = parentRelDir(cur) {
+			nonEmpty[cur] = true
+		}
+	}
+	return removed
+}
+
 // DeleteObject deletes a single file. If idempotent is true, missing objects return nil.
 func (m *Manager) DeleteObject(ctx context.Context, f fs.Fs, relPath string, idempotent bool) error {
 	relPath = NormalizeRelPath(relPath)

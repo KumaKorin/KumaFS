@@ -1809,6 +1809,140 @@ func TestS3ContentTypeAndSafeSniffing(t *testing.T) {
 	}
 }
 
+func TestS3DeletePrunesEmptyDirectoriesAndRespectsPrefixRBAC(t *testing.T) {
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	mountRoot := filepath.Join(env.baseDir, "storage", "sub")
+	s3c := newS3Client(env.s3HTTP.URL, env.rwAK, env.rwSK, true, "")
+
+	mustExist := func(rel string) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(mountRoot, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("expected %q to exist, err=%v", rel, err)
+		}
+	}
+	mustGone := func(rel string) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(mountRoot, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to be pruned, err=%v", rel, err)
+		}
+	}
+
+	// 1 & 2. Single DeleteObject prunes empty ancestors up to mount root (keeping non-empty parents and mount root)
+	for _, k := range []string{"deep/2026/12/30/a.txt", "deep/2026/12/other.txt"} {
+		if _, err := s3c.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String("media"), Key: aws.String(k), Body: strings.NewReader("v"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s3c.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String("media"), Key: aws.String("deep/2026/12/30/a.txt"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustGone("deep/2026/12/30")
+	mustExist("deep/2026/12")
+
+	if _, err := s3c.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String("media"), Key: aws.String("deep/2026/12/other.txt"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustGone("deep/2026/12")
+	mustGone("deep/2026")
+	mustGone("deep")
+	mustExist("")
+
+	// 3. Batch DeleteObjects prunes all emptied branches cleanly
+	for _, k := range []string{"batch/x/1.txt", "batch/x/2.txt", "batch/y/3.txt"} {
+		if _, err := s3c.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String("media"), Key: aws.String(k), Body: strings.NewReader("b"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s3c.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: aws.String("media"),
+		Delete: &types.Delete{Objects: []types.ObjectIdentifier{
+			{Key: aws.String("batch/x/1.txt")},
+			{Key: aws.String("batch/x/2.txt")},
+			{Key: aws.String("batch/y/3.txt")},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustGone("batch/x")
+	mustGone("batch/y")
+	mustGone("batch")
+
+	// 4. Trailing-slash directory marker PutObject + DeleteObject removes empty directory
+	if _, err := s3c.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"), Key: aws.String("emptydir/"), Body: bytes.NewReader(nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustExist("emptydir")
+	if _, err := s3c.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String("media"), Key: aws.String("emptydir/"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustGone("emptydir")
+
+	// 5. Prefix-restricted RBAC credential stops pruning at its prefix boundary (does not delete ancestor tenant/)
+	adm, err := env.st.GetAdminUser(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pxCred := &store.Credential{
+		ID:          "cred-prune-px",
+		OwnerID:     adm.ID,
+		Name:        "prune-prefix",
+		AccessKey:   "AKPRUNE01",
+		SecretKey:   "SKPRUNE01SECRET",
+		Protocols:   []string{"s3"},
+		Permissions: []store.BucketRule{{Bucket: "media", Prefix: "tenant/sub", Access: "readwrite"}},
+		Enabled:     true,
+	}
+	if err := env.st.CreateCredential(ctx, pxCred); err != nil {
+		t.Fatal(err)
+	}
+	pxClient := newS3Client(env.s3HTTP.URL, pxCred.AccessKey, pxCred.SecretKey, true, "")
+	if _, err := pxClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"), Key: aws.String("tenant/sub/a/file.txt"), Body: strings.NewReader("p"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pxClient.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String("media"), Key: aws.String("tenant/sub/a/file.txt"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustGone("tenant/sub/a")
+	mustGone("tenant/sub")
+	mustExist("tenant")
+
+	// 6. WebDAV single-file delete preserves parent empty directory (POSIX semantics)
+	if _, err := s3c.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("media"), Key: aws.String("davkeep/only.txt"), Body: strings.NewReader("d"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delReq, _ := http.NewRequest(http.MethodDelete, env.davHTTP.URL+"/media/davkeep/only.txt", nil)
+	delReq.SetBasicAuth(env.rwAK, env.rwSK)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 for WebDAV delete, got %d", delResp.StatusCode)
+	}
+	mustGone("davkeep/only.txt")
+	mustExist("davkeep")
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
